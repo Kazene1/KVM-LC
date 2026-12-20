@@ -9,6 +9,7 @@ import { fail, isIdentStart, isIdentPart } from './core.js';
  * ================================================================== */
 const KEYWORDS = new Set([
   'state', 'let', 'fn', 'if', 'else', 'for', 'in', 'return', 'after', 'every',
+  'while', 'break', 'continue',
   'and', 'or', 'not', 'is', 'isnt', 'true', 'false', 'null',
 ]);
 
@@ -194,6 +195,16 @@ export class MindParser {
       const iter = this.expr();
       const body = this.block();
       return { k: 'for', varName, idxName, iter, body, line: t.line };
+    }
+    if (t.type === 'kw' && t.value === 'while') {
+      this.next();
+      const test = this.expr();
+      const body = this.block();
+      return { k: 'while', test, body, line: t.line };
+    }
+    if (t.type === 'kw' && (t.value === 'break' || t.value === 'continue')) {
+      this.next();
+      return { k: t.value, line: t.line };
     }
     if (t.type === 'kw' && (t.value === 'after' || t.value === 'every')) {
       this.next();

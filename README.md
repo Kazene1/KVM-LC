@@ -169,6 +169,36 @@ KVM.CAPS / KVM.CAP_GATE     // 能力表（唯一事实源）与 函数→能力
 
 演示：`http://localhost:8080/#/caps.kvm`（存档、通知、剪贴板、视口、声音、分享）。
 
+## 语法大扩容与隔离加固（v0.4）
+
+**语法足够写复杂网页**（虚拟机负责翻译成浏览器认识的原生三元组）：
+
+- **循环与控制**：`while` / `break` / `continue`（写在循环外编译期报错；`while`
+  10 000 轮熔断）；
+- **内建函数 60+**：字符串（`split replace at startsWith endsWith includes repeat
+  slice concat idxOf first last rev`）、数组算法（`sum map filter sortBy`——参数位
+  直接写 `fn` 名）、数学类型（`clamp sqrt pow rand fixed type`）、编解码
+  （`encode/decode` JSON 互转）、时间（`day clock weekday` 零参数取当前时间）、
+  审计（`stats()`）；
+- **新标签**：`grid`（网格）、`table / trow / tcell`（表格，`head=1` → `th`）、
+  `vid`（视频，`auto/mute`）；
+- **新属性**：`tip`(→title) `lines`(→rows) `off`(→disabled) `lock`(→readonly)
+  `min max step` `new`（新窗口 + 自动 `rel=noopener`）`head`；
+- **新事件**：`on:dbl` 双击、`on:long` 长按（500ms 合成）、`on:over / on:out`；
+- **新样式词**：`pos top left right bottom blur trans aspect fit sel cols bgimg`
+  ＋ 状态修饰词 `hover / focus / active` 写在选择器最前（如 `hover box flow=col`）。
+
+**隔离同样加固**（再烂的页面也冲不破）：
+
+| 护栏 | 上限 | 拦什么 |
+| --- | --- | --- |
+| 字符串长度 | 1 000 000 字符 | `s = s + s` 指数膨胀撑爆内存 |
+| 数组长度 | 100 000 项 | 无脑 `push` 吃满内存 |
+| 页面定时器 | 1 000 个同时在册 | `after` 滥建（触发后自动销账） |
+| `while` 轮数 | 10 000 轮 | 条件写错的死循环 |
+| 能力审计 | `stats().caps` | 每次浏览器功能调用按函数记账（含被拒绝的尝试），页面可自查 |
+| 长按 / 新窗口 | 渲染器合成 | `on:long` 500ms 才触发；`new=1` 强制 `_blank + noopener`，页面拿不到原窗句柄 |
+
 ## 故障内核：写得烂也兜底（v0.2）
 
 页面代码可以写得很烂，坏掉的永远只是局部 —— 虚拟机负责兜底：
@@ -184,8 +214,9 @@ KVM.CAPS / KVM.CAP_GATE     // 能力表（唯一事实源）与 函数→能力
 | 泄漏清扫 | `stats()` 账本（状态/效果/作用域/定时器/节点/故障），`sweep()` 回收孤儿，boot 每 30s 自动清扫 |
 | 故障浮层 | `faults` 统一计数留痕，boot 在右下角画 ⚡ 提示（`faultOverlay:false` 可关） |
 
-执行护栏（编译期与运行期双重）：单次事件 200 000 步、`for` 10 000 项、调用深度 100、
-表达式深度 100、flush 风暴熔断 500 轮。
+执行护栏（编译期与运行期双重）：单次事件 200 000 步、`for` 10 000 项、`while` 10 000 轮、
+调用深度 100、表达式深度 100、flush 风暴熔断 500 轮、字符串 100 万字符、数组 10 万项、
+定时器 1000 个（见上表）。
 
 ## 大型项目怎么组织
 

@@ -2,7 +2,7 @@
  * KVM_LC · 自研渲染器：IR → 原生 DOM（createElement + textContent，不用 innerHTML）
  * 从内核单文件按层拆出；公共 API 统一经 kvm.js 门面导出。
  * ================================================================== */
-import { fail, TAGS, EVENTS, strOf, nativeTagOf, safeUrl } from './core.js';
+import { fail, TAGS, EVENTS, strOf, ATTR_ALIAS, BOOL_ATTRS, nativeTagOf, safeUrl } from './core.js';
 
 /* ==================================================================
  * 自研渲染器：把 IR 画成原生 DOM（不使用 innerHTML，页面内容一律
@@ -62,7 +62,19 @@ function buildNode(node, parent, env, scope, ctx, before) {
     if (a.kind !== 'static') continue;
     if (a.name === 'cls') { if (a.value) staticCls.push(a.value); continue; }
     if (a.name === 'lvl') continue; // lvl 只决定标签级别
-    const attrName = a.name === 'hint' ? 'placeholder' : a.name;
+    if (a.name === 'new') {
+      /* new=1 → 安全新窗口：target=_blank + rel=noopener（页面永远拿不到原窗句柄） */
+      if (a.value == 1) {
+        el.setAttribute('target', '_blank');
+        el.setAttribute('rel', 'noopener');
+      }
+      continue;
+    }
+    const attrName = ATTR_ALIAS[a.name] || (a.name === 'hint' ? 'placeholder' : a.name);
+    if (BOOL_ATTRS.has(a.name)) {
+      if (a.value) el.setAttribute(attrName, ''); // off → disabled；lock → readonly
+      continue;
+    }
     const attrVal = (attrName === 'href' || attrName === 'src') ? safeUrl(a.value, attrName) : a.value;
     el.setAttribute(attrName, attrVal);
   }
@@ -72,12 +84,24 @@ function buildNode(node, parent, env, scope, ctx, before) {
   /* 第二遍：动态属性 / 显示 / 绑定 / 事件 */
   for (const a of node.attrs) {
     if (a.kind === 'dyn') {
-      const name = a.name === 'hint' ? 'placeholder' : a.name;
+      const name = ATTR_ALIAS[a.name] || (a.name === 'hint' ? 'placeholder' : a.name);
+      const isBool = BOOL_ATTRS.has(a.name);
+      const isNew = a.name === 'new';
       runtime.effect(
         () => compose(a.parts, env, runtime),
         (v) => {
-          if (name === 'cls') el.className = v ? `${baseCls()} ${v}` : baseCls();
-          else if (name === 'href' || name === 'src') el.setAttribute(name, safeUrl(v, name));
+          if (isNew) {
+            if (v == 1) {
+              el.setAttribute('target', '_blank');
+              el.setAttribute('rel', 'noopener');
+            } else {
+              el.removeAttribute('target');
+              el.removeAttribute('rel');
+            }
+          } else if (name === 'cls') el.className = v ? `${baseCls()} ${v}` : baseCls();
+          else if (isBool) {
+            if (v) el.setAttribute(name, ''); else el.removeAttribute(name);
+          } else if (name === 'href' || name === 'src') el.setAttribute(name, safeUrl(v, name));
           else el.setAttribute(name, v);
         },
         scope,
@@ -109,6 +133,21 @@ function buildNode(node, parent, env, scope, ctx, before) {
       };
       el.addEventListener(isCheck ? 'change' : 'input', handler);
     } else if (a.kind === 'on') {
+      if (a.ev === 'long') {
+        /* long：按下不放满 500ms 才触发（触屏 / 桌面长按通用） */
+        let timer = null;
+        const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
+        const fire = () => {
+          if (!el.isConnected) return; // 元素已移除：不再触发
+          if (runtime.isTripped(a.call)) return; // 已熔断的处理器不再响应
+          runtime.runCall(a.call, env);
+        };
+        el.addEventListener('pointerdown', () => { clear(); timer = setTimeout(() => { timer = null; fire(); }, 500); });
+        el.addEventListener('pointerup', clear);
+        el.addEventListener('pointercancel', clear);
+        el.addEventListener('pointerleave', clear);
+        continue; // long 不再走普通事件绑定
+      }
       const native = EVENTS[a.ev];
       const listener = () => {
         if (runtime.isTripped(a.call)) return; // 已熔断的处理器不再响应

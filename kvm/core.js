@@ -19,6 +19,19 @@
 
 export const VERSION = '0.2.0';
 
+/* 属性别名：自有属性词 → 原生属性名（渲染与导出共用） */
+export const ATTR_ALIAS = {
+  off: 'disabled', lock: 'readonly',
+  tip: 'title', lines: 'rows', auto: 'autoplay', mute: 'muted',
+};
+/* 布尔属性：真值 = 写入（空串），假值 = 移除 */
+export const BOOL_ATTRS = new Set(['off', 'new']);
+
+/* —— 资源配额（隔离护栏：再烂的页面也冲不破这些上限） —— */
+export const MAX_STR = 1000000;    // 单个字符串上限（防 s=s+s 膨胀炸弹）
+export const MAX_ARR = 100000;     // 单个数组上限
+export const MAX_TIMERS = 1000;    // 同页定时器上限
+
 /* ------------------------------------------------------------------ 错误 */
 export class KvmError extends Error {
   constructor(msg, line = 0, col = 0, sourceName = '') {
@@ -48,10 +61,16 @@ export const TAGS = {
   link:  { native: 'a', cls: 'kvm-link' },
   list:  { native: 'ul', cls: 'kvm-list' },
   item:  { native: 'li', cls: 'kvm-item' },
+  grid:  { native: 'div', cls: 'kvm-grid' },
+  table: { native: 'table', cls: 'kvm-table' },
+  trow:  { native: 'tr', cls: 'kvm-trow' },
+  tcell: { native: 'td', cls: 'kvm-tcell' },  // head=1 → th（见 nativeTagOf）
+  vid:   { native: 'video', cls: 'kvm-vid', void: true, init: { controls: '' } },
 };
 
 export const NATIVE_TAG_HINT = new Set([
   'div', 'span', 'p', 'a', 'img', 'input', 'button', 'ul', 'ol', 'li', 'h1', 'h2',
+  'table', 'tr', 'td', 'th', 'video', 'audio', 'textarea', 'select', 'label',
   'h3', 'h4', 'h5', 'h6', 'table', 'tr', 'td', 'th', 'form', 'label', 'select',
   'option', 'textarea', 'script', 'style', 'link', 'meta', 'body', 'html', 'head',
   'section', 'header', 'footer', 'nav', 'main', 'article', 'aside', 'strong', 'em',
@@ -86,6 +105,19 @@ export const SKIN_PROPS = {
   rotate:  { css: 'transform', special: 'rotate' },
   font:    { css: 'font-family' },
   deco:    { css: 'text-decoration' },
+  /* —— v0.4 扩容 —— */
+  pos:     { css: 'position', special: 'pos' },
+  top:     { css: 'top', unit: 'px' },
+  left:    { css: 'left', unit: 'px' },
+  right:   { css: 'right', unit: 'px' },
+  bottom:  { css: 'bottom', unit: 'px' },
+  blur:    { css: 'filter', special: 'blur' },
+  trans:   { css: 'transition', special: 'trans' },
+  aspect:  { css: 'aspect-ratio' },
+  fit:     { css: 'object-fit' },
+  sel:     { css: 'user-select' },
+  cols:    { css: 'grid-template-columns', special: 'cols' },
+  bgimg:   { css: 'background-image', special: 'bgimg' },
 };
 
 /* 事件词表：自有事件名 → 原生事件名 */
@@ -96,6 +128,10 @@ export const EVENTS = {
   enter: '__enter__',   // keydown 过滤 Enter
   focus: 'focus',
   blur: 'blur',
+  dbl: 'dblclick',
+  over: 'pointerover',
+  out: 'pointerout',
+  long: '__long__',   // 长按（渲染器合成：按下 500ms）
 };
 
 /* 内核默认样式（VM 注入，先于页面 @skin） */
@@ -112,6 +148,11 @@ export const KERNEL_CSS = `
 .kvm-field:focus,.kvm-area:focus{border-color:#2563eb}
 .kvm-check{accent-color:#2563eb}
 .kvm-list{list-style:none;margin:0;padding:0}
+.kvm-grid{display:grid;box-sizing:border-box}
+.kvm-table{border-collapse:collapse;box-sizing:border-box}
+.kvm-trow{box-sizing:border-box}
+.kvm-tcell{box-sizing:border-box;padding:8px 12px;border:1px solid #334155;text-align:left}
+.kvm-vid{max-width:100%;box-sizing:border-box}
 .kvm-link{color:#60a5fa}
 .kvm-img{max-width:100%}
 `.trim();
@@ -119,6 +160,10 @@ export const KERNEL_CSS = `
 export function nativeTagOf(node) {
   const meta = TAGS[node.tag];
   let tag = meta.native;
+  if (node.tag === 'tcell') {
+    const headAttr = node.attrs.find((a) => a.name === 'head' && a.kind === 'static');
+    if (headAttr && headAttr.value !== '0' && headAttr.value !== '') tag = 'th';
+  }
   if (node.tag === 'title') {
     const lvlAttr = node.attrs.find((a) => a.name === 'lvl');
     const lvl = lvlAttr && lvlAttr.kind === 'static' ? Number(lvlAttr.value) : 1;

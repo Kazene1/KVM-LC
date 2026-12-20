@@ -2,7 +2,10 @@
  * KVM_LC · 翻译器：同一份 IR → 原生三元组 { html, css, js }（导出通道）
  * 从内核单文件按层拆出；公共 API 统一经 kvm.js 门面导出。
  * ================================================================== */
-import { fail, TAGS, nativeTagOf } from './core.js';
+import { fail, TAGS, ATTR_ALIAS, BOOL_ATTRS, nativeTagOf } from './core.js';
+
+/* 高阶内建：参数位允许传函数名（map/filter/sortBy） */
+const HO = { map: 1, filter: 1, sortBy: 1 };
 import { parse, isBuiltin } from './parser.js';
 import { lvalueRoot, lvaluePath } from './mind.js';
 import { CAPS_PRELUDE_SRC, CAP_GATE } from './caps.js';
@@ -23,7 +26,16 @@ function staticInfo(node) {
     if (a.kind !== 'static') continue;
     if (a.name === 'cls') { if (a.value) cls += ' ' + a.value; continue; }
     if (a.name === 'lvl') continue; // lvl 只决定标签级别，不写进属性
-    attrs[a.name === 'hint' ? 'placeholder' : a.name] = a.value;
+    if (a.name === 'new') {
+      if (a.value == 1) { attrs.target = '_blank'; attrs.rel = 'noopener'; }
+      continue;
+    }
+    const an = ATTR_ALIAS[a.name] || (a.name === 'hint' ? 'placeholder' : a.name);
+    if (BOOL_ATTRS.has(a.name)) {
+      if (a.value) attrs[an] = '';
+      continue;
+    }
+    attrs[an] = a.value;
   }
   return { native: nativeTagOf(node), cls, attrs };
 }
@@ -133,11 +145,15 @@ function genExpr(e, g) {
     case 'call': {
       const isUserFn = g.prog.fnSet.has(e.name);
       const capNeed = CAP_GATE[e.name];
-      const args = e.args.map((a) => (
-        capNeed && !isUserFn && a.k === 'ident' && g.prog.fnSet.has(a.name)
-          ? `__fnref(${q(a.name)})`
-          : genExpr(a, g)
-      )).join(', ');
+      const args = e.args.map((a) => {
+        if (HO[e.name] && a.k === 'ident' && g.prog.fnSet.has(a.name)) {
+          return `function(){ return F.${a.name}.apply(null, arguments); }`;
+        }
+        if (capNeed && !isUserFn && a.k === 'ident' && g.prog.fnSet.has(a.name)) {
+          return `__fnref(${q(a.name)})`;
+        }
+        return genExpr(a, g);
+      }).join(', ');
       if (isUserFn) {
         if (g.locals.has(e.name)) fail(`${e.name} 是变量，不能当函数调用`, e.line, 1, g.prog.sourceName);
         return `F.${e.name}(${args})`;
@@ -178,11 +194,15 @@ function genExpr(e, g) {
 function genCallStmt(call, g) {
   const capNeed = CAP_GATE[call.name];
   const isUserFn = g.prog.fnSet.has(call.name);
-  const args = call.args.map((a) => (
-    capNeed && !isUserFn && a.k === 'ident' && g.prog.fnSet.has(a.name)
-      ? `__fnref(${q(a.name)})`
-      : genExpr(a, g)
-  )).join(', ');
+  const args = call.args.map((a) => {
+    if (HO[call.name] && a.k === 'ident' && g.prog.fnSet.has(a.name)) {
+      return `function(){ return F.${a.name}.apply(null, arguments); }`;
+    }
+    if (capNeed && !isUserFn && a.k === 'ident' && g.prog.fnSet.has(a.name)) {
+      return `__fnref(${q(a.name)})`;
+    }
+    return genExpr(a, g);
+  }).join(', ');
   if (isUserFn) {
     if (g.locals.has(call.name)) fail(`${call.name} 是变量，不能当函数调用`, call.line, 1, g.prog.sourceName);
     return `F.${call.name}(${args});`;
@@ -224,6 +244,19 @@ function genStmts(stmts, g) {
         out.push('} }');
         break;
       }
+      case 'while': {
+        out.push(`{ let __w = 0; while (${genExpr(s.test, g)}) {`);
+        out.push(`if (++__w > 10000) throw new Error('while 超过 10000 轮');`);
+        out.push(...genStmts(s.body, withLocals(g, [])));
+        out.push('} }');
+        break;
+      }
+      case 'break':
+        out.push('break;');
+        break;
+      case 'continue':
+        out.push('continue;');
+        break;
       case 'after':
       case 'every': {
         const ms = genExpr(s.ms, g);
@@ -290,11 +323,18 @@ function genNode(node, g, P, B, Ws, out) {
     if (a.kind === 'dyn') {
       if (a.name === 'cls') {
         out.push(`Ws.push(mk(function(){ const v = ${genCompose(a.parts, g)}; const b = ${q(staticCls)}; ${t}.className = v ? b + ' ' + v : b; }));`);
-      } else {
-        const an = a.name === 'hint' ? 'placeholder' : a.name;
+      } else if (a.name === 'new') {
         const val = genCompose(a.parts, g);
-        const expr = (an === 'href' || an === 'src') ? `__u(${val}, ${q(an)})` : val;
-        out.push(`Ws.push(mk(function(){ ${t}.setAttribute(${q(an)}, ${expr}); }));`);
+        out.push(`Ws.push(mk(function(){ if (${val} == 1) { ${t}.setAttribute('target', '_blank'); ${t}.setAttribute('rel', 'noopener'); } else { ${t}.removeAttribute('target'); ${t}.removeAttribute('rel'); } }));`);
+      } else {
+        const an = ATTR_ALIAS[a.name] || (a.name === 'hint' ? 'placeholder' : a.name);
+        const val = genCompose(a.parts, g);
+        if (BOOL_ATTRS.has(a.name)) {
+          out.push(`Ws.push(mk(function(){ if (${val}) ${t}.setAttribute(${q(an)}, ''); else ${t}.removeAttribute(${q(an)}); }));`);
+        } else {
+          const expr = (an === 'href' || an === 'src') ? `__u(${val}, ${q(an)})` : val;
+          out.push(`Ws.push(mk(function(){ ${t}.setAttribute(${q(an)}, ${expr}); }));`);
+        }
       }
     } else if (a.kind === 'show') {
       out.push(`Ws.push(mk(function(){ ${t}.style.display = (${genExpr(a.test, g)}) ? '' : 'none'; }));`);
@@ -435,7 +475,18 @@ var __capctx = {
 };
 function ON(el, ev, fn) {
   if (ev === 'enter') el.addEventListener('keydown', function (e) { if (e.key === 'Enter') fn(e); });
-  else el.addEventListener(ev === 'tap' ? 'click' : ev === 'type' ? 'input' : ev, fn);
+  else if (ev === 'long') {
+    var t = null;
+    var c = function () { if (t) { clearTimeout(t); t = null; } };
+    el.addEventListener('pointerdown', function () { c(); t = setTimeout(function () { t = null; if (el.isConnected) fn(); }, 500); });
+    el.addEventListener('pointerup', c);
+    el.addEventListener('pointercancel', c);
+    el.addEventListener('pointerleave', c);
+  }
+  else {
+    var m = { tap: 'click', type: 'input', dbl: 'dblclick', over: 'pointerover', out: 'pointerout' };
+    el.addEventListener(m[ev] || ev, fn);
+  }
 }
 function __when(p, b, test, buildThen, buildElse) {
   var a = C('kvm:when'), z = C('kvm:/when');
@@ -516,6 +567,62 @@ function range(a, b) { var r = []; for (var i = a; i < b; i++) r.push(i); return
 function title(s) { document.title = S(s); }
 function toast(s) { console.log('[toast] ' + S(s)); }
 function goto(p) { location.hash = '#/' + p; }
+function split(s, sep) { s = s == null ? '' : S(s); sep = sep === undefined ? '' : S(sep); if (sep === '') return s.split(''); return s.split(sep); }
+function replace(s, a, b) { s = s == null ? '' : S(s); a = S(a); b = S(b); if (a === '') return s; return s.split(a).join(b); }
+function at(s, i) { s = s == null ? '' : S(s); var n = Number(i); if (n < 0) n = s.length + n; return s.charAt(n); }
+function startsWith(s, p) { return String(s == null ? '' : S(s)).indexOf(S(p)) === 0; }
+function endsWith(s, p) { s = String(s == null ? '' : S(s)); p = S(p); return p === '' ? true : s.slice(-p.length) === p; }
+function includes(a, k) {
+  if (Array.isArray(a)) { for (var i = 0; i < a.length; i++) { if (a[i] === k) return true; } return false; }
+  return String(a == null ? '' : a).indexOf(String(k)) >= 0;
+}
+function repeat(s, n) { s = S(s); var k = Math.max(0, Math.min(100000, Math.floor(Number(n) || 0))); var out = s.repeat(k); if (out.length > 1e6) throw new Error('字符串超过 1000000 字符上限'); return out; }
+function slice(a, i, j) {
+  if (typeof a === 'string') { var n = a.length; var s = i == null ? 0 : Number(i); var e = j == null ? n : Number(j); if (s < 0) s = Math.max(0, n + s); if (e < 0) e = n + e; return a.slice(s, e); }
+  var xs = a == null ? [] : a;
+  return xs.slice(Number(i || 0), j == null ? undefined : Number(j));
+}
+function concat(a, b) {
+  if (Array.isArray(a)) { var r = a.slice(); var ys = b == null ? [] : b; for (var i = 0; i < ys.length; i++) r.push(ys[i]); return r; }
+  return S(a) + S(b);
+}
+function idxOf(a, k) { if (Array.isArray(a)) return a.indexOf(k); return S(a).indexOf(S(k)); }
+function first(a) { return Array.isArray(a) ? (a.length ? a[0] : null) : String(a == null ? '' : a).charAt(0); }
+function last(a) { return Array.isArray(a) ? (a.length ? a[a.length - 1] : null) : String(a == null ? '' : a).slice(-1); }
+function rev(a) { if (typeof a === 'string') return a.split('').reverse().join(''); var xs = a == null ? [] : a; return xs.slice().reverse(); }
+function sortBy(a, f) {
+  var xs = (a == null ? [] : a).slice();
+  var dec = f == null || (typeof f === 'string' && f.charAt(0) === '-');
+  var key;
+  if (typeof f === 'string') {
+    var k = dec ? f.slice(1) : f;
+    key = k ? function (x) { return x == null ? null : x[k]; } : function (x) { return x; };
+  }
+  else if (typeof f === 'function') key = f;
+  else key = function (x) { return x; };
+  xs.sort(function (x, y) {
+    var kx = key(x), ky = key(y);
+    if (kx == null) kx = ''; if (ky == null) ky = '';
+    var c = kx < ky ? -1 : kx > ky ? 1 : 0;
+    return dec ? -c : c;
+  });
+  return xs;
+}
+function sum(a) { var t = 0; var xs = a == null ? [] : a; for (var i = 0; i < xs.length; i++) t += Number(xs[i]) || 0; return t; }
+function map(a, f) { var xs = a == null ? [] : a; var r = []; for (var i = 0; i < xs.length; i++) r.push(f(xs[i], i)); return r; }
+function filter(a, f) { var xs = a == null ? [] : a; var r = []; for (var i = 0; i < xs.length; i++) if (f(xs[i], i)) r.push(xs[i]); return r; }
+function clamp(x, lo, hi) { x = Number(x); lo = Number(lo); hi = Number(hi); return x < lo ? lo : x > hi ? hi : x; }
+function type(v) { if (v == null) return 'null'; if (Array.isArray(v)) return 'arr'; if (typeof v === 'number') return 'num'; if (typeof v === 'string') return 'str'; if (typeof v === 'boolean') return 'bool'; return 'obj'; }
+function encode(v) { var s = JSON.stringify(v); if (s && s.length > 1e6) throw new Error('字符串超过 1000000 字符上限'); return s; }
+function decode(s) { try { return JSON.parse(String(s)); } catch (e) { throw new Error('decode 不是合法 JSON'); } }
+function fixed(x, n) { return (Number(x) || 0).toFixed(n == null ? 2 : Number(n)); }
+function sqrt(x) { return Math.sqrt(Number(x) || 0); }
+function pow(x, y) { return Math.pow(Number(x) || 0, Number(y) || 0); }
+function rand() { return Math.random(); }
+function day() { var d = new Date(); function p(n) { return n < 10 ? '0' + n : '' + n; } return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }
+function clock() { var d = new Date(); function p(n) { return n < 10 ? '0' + n : '' + n; } return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()); }
+function weekday() { return new Date().getDay(); }
+function stats() { return { caps: {}, timers: 0, elements: 0 }; }
 `.trim();
 
 function genJs(prog) {

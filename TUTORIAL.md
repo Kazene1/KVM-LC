@@ -417,21 +417,155 @@ const file = KVM.assemble(triple);   // 单文件 HTML 字符串
 
 > 小知识：标识符**支持中文**——`fn 分享好`、`state 数量` 都合法，回调名随便起。
 
+## 第 13 课：循环、高阶函数与隔离护栏（v0.4）
+
+复杂网页离不开三件事：**循环**（算、找、攒）、**高阶工具**（排、筛、映射）、
+**护栏**（写烂了也冲不破）。这一课全讲完。
+
+### 13.1 while / break / continue
+
+```text
+@mind
+  state tip = ""
+  fn guess {
+    let target = 7
+    let i = 0
+    while i < 100 {
+      i = i + 1
+      if i == 3 { continue }     // 跳过本轮
+      if i > target { break }    // 提前退出
+    }
+    tip = "找到 " + str(i)
+  }
+@done
+```
+
+- `break` / `continue` **只能写在 `for` / `while` 里** —— 写在外面编译期直接报错；
+- `while` 最多跑 **10 000 轮**：条件写错变成死循环时，虚拟机熔断并报告，
+  页面不会卡死浏览器。
+
+### 13.2 字符串与数组工具箱
+
+```text
+@mind
+  fn demo {
+    let line = "kvm-lc,rocks"
+    let parts = split(line, ",")        // ["kvm-lc", "rocks"]
+    let head = slice(parts[0], 0, 3)    // "kvm"
+    let nums = [3, 1, 2]
+    let total = sum(nums)               // 6
+    let joined = join(rev(parts), "-")  // "rocks-kvm-lc"
+    return [len(parts), head, total, joined]
+  }
+@done
+```
+
+常用一批：`split replace at startsWith endsWith includes repeat slice concat
+idxOf first last rev sum` —— 语义与直觉一致，完整表见 SPEC §5.3。
+
+### 13.3 map / filter / sortBy：把循环交给内建
+
+```text
+@mind
+  state ranking = []
+  fn double(x) { return x * 2 }
+  fn isBig(x) { return x >= 3 }
+  fn calc {
+    let xs = [1, 2, 3, 4]
+    let doubled = map(xs, double)        // [2, 4, 6, 8]
+    let big = filter(xs, isBig)          // [3, 4]
+    ranking = sortBy(doubled, "-")       // [8, 6, 4, 2] 降序
+  }
+@done
+```
+
+- **参数位直接写 `fn` 名**（`map(xs, double)`）——这是全语言唯一允许函数出现
+  在值位置的地方，编译器只在这里放行；
+- `sortBy(列表)` 升序、`sortBy(列表, "字段")` 按对象字段、`"-字段"` 降序、
+  `sortBy(列表, fn)` 按键函数；`map/filter` 对字符串按字符处理。
+
+### 13.4 表格、网格与视频
+
+```text
+@body
+  table
+    trow
+      tcell head=1 "名字"      // head=1 → 表头单元格 th
+      tcell head=1 "分数"
+    for r in ranking
+      trow
+        tcell "{{ r.name }}"
+        tcell "{{ r.score }}"
+  grid cls=gallery             // 配 @skin 的 cols=N 变成真网格
+  vid src="intro.mp4" auto=1 mute=1    // autoplay + muted
+@done
+```
+
+新标签：`grid` `table` `trow` `tcell` `vid`；配套属性 `head` `lines` `min`
+`max` `step` `auto` `mute`；`tip="…"` 悬停提示（→title）、`off=1` 禁用、
+`lock=1` 只读、`new=1` 链接强制新窗口（自动 `_blank + noopener`）。
+
+### 13.5 新事件：双击 / 长按 / 悬停进出
+
+```text
+@body
+  box on:dbl=zoom "双击放大"
+  box on:long=del "长按删除（500 毫秒）"
+  box on:over=preview on:out=hide "悬停预览"
+@done
+```
+
+`on:long` 由虚拟机合成：**按下不放满 500ms 不触发**，触屏长按与鼠标长按一致。
+
+### 13.6 隔离护栏：写烂了也冲不破
+
+| 护栏 | 上限 | 拦住什么 |
+| --- | --- | --- |
+| 字符串长度 | 1 000 000 字符 | `s = s + s` 指数膨胀 |
+| 数组长度 | 100 000 项 | 无脑 `push` 吃内存 |
+| 定时器 | 1 000 个同时在册 | 滥建 `after/every`（after 触发后自动销账） |
+| `while` | 10 000 轮 | 死循环 |
+| `repeat` | 10 万次 / 100 万字符 | `repeat("x", 999999999)` |
+| 能力审计 | `stats().caps` | 每次浏览器功能调用都记账，页面可自查 |
+
+```text
+@mind
+  fn audit {
+    let c = stats().caps            // 如 { save: 3, httpGet: 1 }
+    toast("本页浏览器功能调用：" + str(len(keys(c))))
+  }
+@done
+```
+
+**练习**：做一个成绩排行板 —— `field` 输入姓名与分数（`bind` 绑定），
+`btn` 点击后 `push` 进 `state` 列表，`table` 里用 `sortBy(list, "-score")`
+展示名次；给每行加 `on:long` 长按移除该行；页脚用 `stats().caps` 显示
+本页共调用了多少次浏览器功能。
+
+---
+
 ## 附录 A：词表速查
 
-**自有标签**（14）：`stage` `box` `row` `col` `txt` `title` `btn` `field`
-`area` `check` `list` `item` `img` `link`
-（→ 原生 `div/span/h1..h6/button/input/textarea/ul/li/img/a`，全部带 `.kvm-*` 类）
+**自有标签**（19）：`stage` `box` `row` `col` `txt` `title` `btn` `field`
+`area` `check` `list` `item` `img` `link` `grid` `table` `trow` `tcell` `vid`
+（→ 原生 `div/span/h1..h6/button/input/textarea/ul/li/img/a/table/tr/video`，
+全部带 `.kvm-*` 类；`tcell head=1` → `th`）
 
-**样式词**（27）：`pad` `margin` `gap` `bg` `fg` `size` `weight` `track`
+**样式词**（39）：`pad` `margin` `gap` `bg` `fg` `size` `weight` `track`
 `width` `height` `round` `border` `shadow` `align` `valign` `justify`
 `flow` `wrap` `opacity` `z` `cursor` `line` `over` `font` `deco` `rotate`
+＋ v0.4：`pos` `top` `left` `right` `bottom` `blur` `trans` `aspect` `fit`
+`sel` `cols` `bgimg`
+（状态修饰词写在选择器最前：`hover` `focus` `active`，如 `hover box flow=col`）
 
 **属性**：`id` `cls` `src` `href` `alt` `hint` `type` `lvl` `bind` `show`
+＋ `tip` `lines` `off` `lock` `min` `max` `step` `new` `head` `auto` `mute`
 
 **事件**：`on:tap` `on:type` `on:change` `on:enter` `on:focus` `on:blur`
+＋ `on:dbl` `on:long`（500ms 长按） `on:over` `on:out`
 
-**语句关键字**：`state` `let` `fn` `if` `else` `for` `in` `return` `after` `every`
+**语句关键字**：`state` `let` `fn` `if` `else` `for` `in` `while` `break`
+`continue` `return` `after` `every`
 
 **能力函数**（先 `@need` 声明，见第 12 课）：`save` `load` `drop` `storeKeys`
 `httpGet` `httpPost` `clipWrite` `clipRead` `notify` `shake` `geo` `fullOn` `fullOff`
@@ -443,6 +577,11 @@ const file = KVM.assemble(triple);   // 单文件 HTML 字符串
 **内建函数**：`log` `len` `str` `num` `upper` `lower` `trim` `join` `push`
 `remove` `has` `keys` `values` `now` `min` `max` `abs` `floor` `ceil` `round`
 `range` `title` `toast` `goto`
+＋ v0.4 字符串：`split` `replace` `at` `startsWith` `endsWith` `includes`
+`repeat` `slice` `concat` `idxOf` `first` `last` `rev`
+＋ 数组算法：`sum` `map` `filter` `sortBy`
+＋ 数学类型：`clamp` `sqrt` `pow` `rand` `fixed` `type` `encode` `decode`
+＋ 时间审计：`day` `clock` `weekday` `stats`
 
 **段落标记**：`@page` `@skin` `@body` `@mind` `@use` `@need` `@done`（`//` 注释）
 
