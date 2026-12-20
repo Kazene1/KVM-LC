@@ -1,0 +1,212 @@
+# KVM_LC 语言规范 v0.1
+
+本文件描述 `kvm.js` 当前实现的可执行语义。关键字区分大小写；标识符为
+`[A-Za-z_][A-Za-z0-9]*`（暂不支持 Unicode 标识符）；注释 `// …` 到行尾。
+
+## 1. 翻译阶段
+
+```
+.kvm 源码 → 分段(@page/@skin/@body/@mind) → 词法(Tokenize) → 语法(Parse)
+        → 名字检查(check) → IR{ page, skin, body, mind }
+        │
+        ├─ 运行期：createRuntime(解释器) + render(自研渲染器)
+        │        → 原生 DOM / <style> CSSOM / addEventListener
+        └─ 导出期：translate() → { html, css, js } → kvmc 组装单文件原生 HTML
+```
+
+- 语法错误抛 `KvmError`，消息带 `源名:行:列`；`KVM.verify()` 把它变成
+  永不抛异常的 `{ ok, errors[] }`。
+- 同一源码两次 `translate()` 结果逐字节相同（确定性产物）。
+
+## 2. 文件结构
+
+```ebnf
+file   = [ "@page" page-line ], section*, page-line 为单行；
+section= ("@skin" | "@body" | "@mind"), 行*, "@done" ;
+```
+
+- `@page 名字 [title="…"]` 单行、可省略；`title` 缺省用页面名。
+- 三段各自最多一次、顺序任意、必须以 `@done` 结束；空段合法。
+- 段外只允许空行与 `//` 注释；出现其他内容报错。
+
+## 3. @skin —— 样式段
+
+行格式（空格分隔，行尾 `//` 注释）：
+
+```
+选择器   prop=value  prop=value …
+```
+
+- **选择器**（可多段组成后代链）：
+  - 标签段只认自有标签：`box`、`row`… 编译为内核标记类 `.kvm-box`；
+  - `.类名`、`#id`、复合 `box.card`、后代 `box .card`；
+  - 原生标签（`div`/`h1`…）在选择器里同样被拒绝。
+- **属性值**：裸值不能带空格（`width=50%`、`size=1.5rem` 合法）；带空格用引号
+  （`shadow="0 2px 8px #0008"`）。纯数字对 px 属性自动补 `px`。
+- 未知属性报错并列出可用词表。
+
+### 3.1 自有样式词 → 原生 CSS
+
+| 词 | CSS | 单位 | 词 | CSS | 单位 |
+| --- | --- | --- | --- | --- | --- |
+| `pad` | padding | px | `align` | text-align | — |
+| `margin` | margin | px | `valign` | align-items | — |
+| `gap` | gap | px | `justify` | justify-content | — |
+| `bg` | background-color | — | `flow` | flex-direction | `row`/`col` |
+| `fg` | color | — | `opacity` | opacity | — |
+| `size` | font-size | px | `z` | z-index | — |
+| `weight` | font-weight | — | `cursor` | cursor | — |
+| `track` | letter-spacing | px | `line` | line-height | — |
+| `width`/`height` | width/height | px | `over` | overflow | — |
+| `round` | border-radius | px | `rotate` | transform | `rotate(Ndeg)` |
+| `border` | border | 数字→`Npx solid currentColor` | `font` | font-family | — |
+| `shadow` | box-shadow | — | `deco` | text-decoration | — |
+
+内核默认样式（`.kvm-row` 弹性横排等）先于页面 @skin 注入，页面可覆盖。
+
+## 4. @body —— 结构段
+
+**缩进树**（空格，禁 Tab；顶层缩进必须一致；更深一级即为子节点，`}` 不需要）。
+行首 token 必须是自有标签或 `when` / `for` / `else`。
+
+```ebnf
+element  = tag, { attr | text } ;
+text     = "…"（可含 {{ 表达式 }}） | 裸词 | {{ 表达式 }} ;
+when     = "when", 表达式, 子行*  [ "else", 子行* ] ;   // else 与 when 同缩进
+for      = "for", 名字, [ "," 名字 ], "in", 表达式, 子行* ;
+```
+
+约束：
+- **一个元素要么写文本，要么写子节点**，不能同时；
+- 空元素 `field / check / img` 不能有子节点与文本；
+- `stage` 由虚拟机注入，页面里手写报错；
+- 属性值含空格必须加引号；引号值里的 `{{ }}` 与文本里的 `{{ }}` 同为插值。
+
+### 4.1 自有标签 → 原生标签
+
+| KVM | 原生 | 说明 | KVM | 原生 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `stage` | `div.kvm-stage` | VM 注入根 | `field` | `input[type=text]` | 空元素 |
+| `box` | `div.kvm-box` | 通用容器 | `check` | `input[type=checkbox]` | 空元素 |
+| `row` | `div.kvm-row` | 弹性横排 | `area` | `textarea` | 多行输入 |
+| `col` | `div.kvm-col` | 弹性纵排 | `img` | `img` | 空元素 |
+| `txt` | `span.kvm-txt` | 行内文本 | `link` | `a` | 链接 |
+| `title` | `h1..h6` | `lvl=1..6` 定级 | `list` | `ul` | 列表 |
+| `btn` | `button[type=button]` | 按钮 | `item` | `li` | 列表项 |
+
+### 4.2 属性
+
+| 写法 | 语义 |
+| --- | --- |
+| `id=x` `cls="a b"` | 原生 id / class（cls 支持 `{{ }}` 动态拼接） |
+| `src=… href=… alt=…` | 原生属性 |
+| `hint="…"` | → `placeholder` |
+| `type=text` | field 的类型：text/password/number/email/search |
+| `lvl=1..6` | title 级别（编译期换标签，不写进属性） |
+| `bind=状态名` | 双向绑定（field/area→`value`，check→`checked`） |
+| `show=表达式` | 真假切换 `display:none` |
+| `on:tap=inc` | 事件：值是调用式，`inc` 等价 `inc()` |
+| `on:tap=add(2)` | 带参调用；参数在当前作用域求值 |
+
+事件词表：`tap`(click) `type`(input) `change` `enter`(keydown 过滤 Enter)
+`focus` `blur`。
+
+## 5. @mind —— 逻辑段
+
+语句**一行一条**（块用 `{}`，块内同样一行一条）；`//` 注释。
+
+```ebnf
+stmt = "state", 名, "=", 表达式, 换行            // 仅顶层
+     | "let", 名, "=", 表达式, 换行              // 仅 fn/if/for 内
+     | "fn", 名, ["(" 参数, … ")"], 块
+     | "if", 表达式, 块, ["else", ("if"… | 块)]
+     | "for", 名, ["," 名], "in", 表达式, 块
+     | "return", [表达式], 换行
+     | 赋值目标, ("="|"+="|"-="|"*="|"/="|"%="), 表达式, 换行
+     | 表达式, 换行 ;
+```
+
+`else` 允许换行后出现。`state`/`fn` 不能嵌套；`return`/`let` 只在函数语境。
+
+### 5.1 表达式
+
+优先级从低到高：
+
+```
+or  <  and  <  not  <  (is isnt == != < <= > >=)  <  (+ -)  <  (* / %)  <  一元 -  <  后缀  <  原子
+```
+
+- 逻辑词是 `and / or / not`；相等是 `is / isnt`（`== / !=` 为友好别名，语义
+  同 `Object.is`，无隐式类型转换）。
+- 原子：数字、字符串（`"…"` `'…'`，支持 `\n \t \\ \" \u{…}`）、`true/false/null`、
+  名字、`(...)`、数组 `[a, b]`、对象 `{ k: v }`。
+- 后缀：`a.b` 字段、`a[i]` 下标、`f(x)` 调用。**只能按名字调用**（函数不可当值）。
+- 只允许调用：`fn`、内建函数；对象原型方法不可达（无宿主逃逸面）。
+- `+` 对字符串是拼接（任一侧为串），其余算术按 JS 数值语义。
+
+### 5.2 赋值语义（copy-on-write）
+
+给 `a.b.c = v` 赋值时沿路径**结构复制**再写回根：`items[i].done = …` 产生新的
+`items` 数组引用 → 依赖 `items` 的列表/绑定随之重建。顶层 `state` 是唯一可写根；
+局部变量（参数/`let`/循环变量）赋值同样按路径复制，但不回写状态。
+
+### 5.3 内建函数
+
+```
+log(…)  len(x)  str(v)  num(v)  upper(s)  lower(s)  trim(s)  join(a, sep)
+push(a, x) → 新数组   remove(a, i) → 新数组   has(o, k)  keys(o)  values(o)
+now()  min(…)  max(…)  abs  floor  ceil  round  range(a, b)
+title(s)  toast(s)  goto(page)
+```
+
+`push/remove` **返回新数组不改原数组**（配合 copy-on-write 反应式模型）。
+
+## 6. 反应式模型
+
+- 每个 `state` 是一个信号单元；**依赖粒度 = state 变量**（读到 `u.name` 也订阅
+  `u` 本身）。
+- 渲染效果（文本插值、动态属性、`show`、`when`、`for`、绑定回写）在求值时收集
+  读过的 state；state 置脏 → flush 重算。**局部变量不参与收集**。
+- 事件处理器执行完同步 flush；输入绑定同步落地；其余变更走微任务批量 flush。
+- `when` 只在真假翻转时重建分支（先销毁旧分支作用域再建新的）；`for` 在引用
+  变化时整体重建（配合 copy-on-write）。分支作用域销毁时效果、监听器一并回收。
+
+## 7. 运行期限制
+
+| 限制 | 值 | 越界表现 |
+| --- | --- | --- |
+| 单次事件/绑定执行步数 | 200 000 | `KvmError 执行超出步数上限` |
+| `for` / `range` 项数 | 10 000 | `KvmError 超过 10 000 项` |
+| 函数调用深度 | 100 | `KvmError 调用层数超过 100` |
+| 单次 flush 轮数 | 10 000 | `KvmError 更新风暴` |
+
+## 8. 虚拟机启动与站点政策
+
+1. 浏览器请求 `/` → 服务器返回**生成的引导外壳**（仓库无 `.html` 文件；外壳仅含
+   空根节点 + 引导脚本 + 失败兜底，零页面内容）。
+2. 外壳 `import('./kvm.js')` → `KVM.boot(root)`；失败则显示「虚拟机未启动，页面
+   拒绝显示」。
+3. BIOS 三步自检（核心 / 分析器 / 渲染器）→ 解析 `location.hash`（`#/名字.kvm`，
+   仅允许 `[A-Za-z0-9_-]+.kvm`，拒绝路径穿越与其它后缀）。
+4. `fetch('apps/名字.kvm')` 按 `text/plain` 取源码（无执行权）→ 编译 → 渲染 →
+   **页面在此之后才出现**；404/编译错误显示虚拟机风格错误页。
+5. `hashchange` → 卸载旧实例、重走启动流程（每次打开应用都重新穿过虚拟机）。
+
+服务器只放行三种地址：`/`（外壳）、`/kvm.js`（内核）、`/apps/*.kvm`（文本）；
+`.html/.htm/.css` 与其余 `.js` 一律 404 并注明「后缀已被接管」；`.mjs/.md/.json`
+不对外提供；非 GET → 405。
+
+## 9. 导出（离线三元组）
+
+```js
+const { html, css, js } = KVM.translate(src);
+const file = KVM.assemble({ html, css, js });   // 单文件原生 HTML
+```
+
+- `html`：静态骨架（动态文本/属性/条件/列表以 `data-kvm-*` 标记与锚点注释表示）；
+- `css`：内核默认样式 + 页面 @skin 的原生 CSS 全文；
+- `js`：固定运行时前奏（信号/效果/元素构建/内建）+ 生成的函数表、状态、
+  构建器与事件挂接 —— 与运行期解释器**同一 IR、同一语义**（`is`→`Object.is`、
+  路径赋值→`setPath`、`for`→`__for`），但它是静态产物，不经 `eval` 执行。
+- `node scripts/kvmc.mjs apps/x.kvm` 产出 `dist/x.html`；`dist/` 不被服务器提供，
+  站点运行永远走虚拟机。
