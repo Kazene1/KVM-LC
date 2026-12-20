@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 
 import {
   parse, verify, translate, assemble, createRuntime, mount, boot, routePage,
+  resolveUses, faults,
   KvmError, VERSION, DEFAULT_PAGE, TAGS, SKIN_PROPS,
 } from '../kvm.js';
 import { makeDoc, walk, findText, findTag, findTags } from './fakedom.mjs';
@@ -332,8 +333,10 @@ test('verify 永不抛异常', () => {
 console.log('\n[5] 自研渲染器（fake DOM）');
 
 const COUNTER = read('apps/counter.kvm');
-const TODO = read('apps/todo.kvm');
+const TODO_RAW = read('apps/todo.kvm');
 const GUIDE = read('apps/guide.kvm');
+/* todo 是三后缀拆分示范：.kvm 结构 + @use .kvs 样式 + .kvl 逻辑 */
+const TODO = await resolveUses(TODO_RAW, { read: async (n) => read('apps/' + n) });
 
 test('mount counter：创建原生节点 + 注入样式', () => {
   const doc = makeDoc();
@@ -469,8 +472,208 @@ test('dispose 后效果全部销毁、无残留节点', () => {
   assert.equal(root.childNodes.length, 0);
 });
 
+/* ============================================================ 三后缀与 @use */
+console.log('\n[6] 三后缀体系与 @use 拆分（.kvm/.kvs/.kvl 替身 html/css/js）');
+
+await testAsync('@use 解析：.kvs → @skin、.kvl → @mind，按序合并', async () => {
+  const files = {
+    'base.kvs': 'box pad=7\nbtn bg=#123456',
+    'logic.kvl': 'state x = 4\nfn inc { x = x + 1 }',
+    'page.kvm': '@page p\n@use base.kvs\n@use logic.kvl\n@body\n  box "hi {{ x }}"\n@done\n',
+  };
+  const resolved = await resolveUses(files['page.kvm'], { read: async (n) => files[n] });
+  const p = parse(resolved, 'page.kvm');
+  assert.ok(p.css.includes('padding:7px'), '.kvs 内容进了 CSS');
+  assert.ok(p.css.includes('background-color:#123456'));
+  assert.equal(p.states[0].name, 'x', '.kvl 内容进了逻辑');
+  assert.equal(p.body.children[0].tag, 'box');
+});
+
+await testAsync('@use 链式引入与循环检测', async () => {
+  const files = {
+    'a.kvs': 'box pad=1',
+    'b.kvs': '@use a.kvs\ntxt fg=#fff',
+    'loop.kvs': '@use loop.kvs\nbox pad=2',
+  };
+  const ok = await resolveUses('@use b.kvs\n@body\n  txt "x"\n@done\n', { read: async (n) => files[n] });
+  assert.ok(ok.includes('@skin') && ok.includes('padding:1px') === false, '外层已包段落');
+  const p = parse(ok, 't.kvm');
+  assert.ok(p.css.includes('padding:1px'), '链式引入的 a.kvs 也合并了');
+  const loopErr = await resolveUses('@use loop.kvs\n@body\n  txt "x"\n@done\n', { read: async (n) => files[n] }).catch((e) => e);
+  assert.ok(loopErr instanceof KvmError && /循环引入/.test(loopErr.msg), '循环引入被拒绝');
+});
+
+test('未解析的 @use 直接 parse → 明确指引', () => {
+  assert.throws(() => parse('@use a.kvs\n@body\n  txt "x"\n@done\n', 'x.kvm'), /resolveUses/);
+});
+
+await testAsync('@use 只认 .kvs/.kvl 后缀', async () => {
+  const err = await resolveUses('@use evil.js\n@body\n  txt "x"\n@done\n', { read: async () => '' }).catch((e) => e);
+  assert.ok(err instanceof KvmError && /只能引入 \.kvs/.test(err.msg));
+});
+
+test('todo.kvm 拆分后仍是合法页面（结构在 .kvm）', () => {
+  const p = parse(TODO, 'todo.kvm');
+  assert.equal(p.page.name, 'todo');
+  assert.ok(p.css.includes('.kvm-box.card'), '样式来自 todo.kvs');
+  assert.ok(p.states.some((s) => s.name === 'items'), '逻辑来自 todo.kvl');
+});
+
+/* ================================================================ 故障内核 */
+console.log('\n[7] 故障内核：写得烂也兜底（隔离 / 熔断 / 配额 / 清扫）');
+
+test('事件处理器运行期出错 → 隔离，页面继续可用', () => {
+  faults.reset();
+  const doc = makeDoc();
+  const root = doc.createElement('div');
+  const src = `@page t
+@body
+  btn on:tap=boom "炸"
+  btn on:tap=ok "好"
+  txt "{{ n }}"
+@done
+@mind
+  state n = 0
+  state nul = null
+  fn boom { return nul.field }
+  fn ok { n = n + 1 }
+@done
+`;
+  const h = mount(src, root, { document: doc, hooks });
+  const [b1, b2] = findTags(root, 'button');
+  b1.fire('click');
+  b1.fire('click');
+  assert.ok(faults.count >= 2, '故障被记录');
+  assert.ok(faults.snapshot().entries.some((e) => /事件处理出错/.test(e.msg)), '错误被隔离上报');
+  assert.equal(h.get('n'), 0, '坏处理器没有污染状态');
+  b2.fire('click');
+  assert.equal(h.get('n'), 1, '好处理器照常工作');
+  h.dispose();
+  faults.reset();
+});
+
+await testAsync('依赖自我触发（写得烂的绑定）→ 更新风暴熔断，页面活着', async () => {
+  faults.reset();
+  const doc = makeDoc();
+  const root = doc.createElement('div');
+  const src = `@page t
+@body
+  txt "{{ churn() }}"
+  btn on:tap=step "步进"
+@done
+@mind
+  state n = 0
+  fn churn {
+    n = n + 1
+    return n
+  }
+  fn step { n = n + 100 }
+@done
+`;
+  const h = mount(src, root, { document: doc, hooks });
+  const btn = findTags(root, 'button')[0];
+  await new Promise((r) => setTimeout(r, 20)); // 等微任务 flush 走完熔断
+  assert.ok(faults.snapshot().entries.some((e) => /更新风暴已熔断/.test(e.msg)), '风暴被熔断：' + JSON.stringify(faults.snapshot().entries.slice(-2)));
+  const n = h.get('n');
+  assert.ok(n > 0 && n < 5000, `n 被限制在熔断范围内（实际 ${n}）`);
+  btn.fire('click');
+  assert.equal(h.get('n'), n + 100, '熔断后页面事件继续响应');
+  h.dispose();
+  faults.reset();
+});
+
+test('效果配额：超过 maxEffects 受控拒绝（不是浏览器崩溃）', () => {
+  faults.reset();
+  const doc = makeDoc();
+  const root = doc.createElement('div');
+  assert.throws(() => mount(COUNTER, root, { document: doc, hooks, maxEffects: 2 }), /配额/);
+  faults.reset();
+});
+
+test('stats / sweep：运行期账本与泄漏清扫', () => {
+  const doc = makeDoc();
+  const root = doc.createElement('div');
+  const h = mount(TODO, root, { document: doc, hooks });
+  h.set('draft', '写点什么'); // 触发一次响应式 flush，账本里应有记录
+  const s = h.stats();
+  assert.ok(s.effectsAlive >= 4, `effectsAlive=${s.effectsAlive}`);
+  assert.ok(s.domNodes > 10, `domNodes=${s.domNodes}`);
+  assert.equal(s.states, 2);
+  assert.ok(s.flushes >= 1);
+  assert.ok(s.elementsCreated >= 10, `elementsCreated=${s.elementsCreated}`);
+  const reclaimed = h.sweep();
+  assert.ok(Number.isInteger(reclaimed) && reclaimed >= 0, 'sweep 返回回收数');
+  h.dispose();
+  const s2 = h.stats();
+  assert.equal(s2.effectsAlive, 0, 'dispose 后效果全部回收');
+  assert.equal(s2.scopes, 0, 'dispose 后作用域全部回收');
+  assert.equal(s2.domNodes, 0, 'dispose 后节点计数归零');
+  assert.ok(Array.isArray(h.faults().entries), '故障快照可查');
+});
+
+await testAsync('定时器 after / every：延迟与节拍执行，dispose 全部清理', async () => {
+  const doc = makeDoc();
+  const root = doc.createElement('div');
+  let beats = 0;
+  const src = `@page t
+@body
+  txt "{{ n }}"
+@done
+@mind
+  state n = 0
+  after 10 {
+    n = 1
+  }
+  every 5 {
+    beat()
+  }
+  fn beat { toast("滴") }
+@done
+`;
+  const h = mount(src, root, { document: doc, hooks: { ...hooks, toast: () => { beats++; } } });
+  assert.equal(h.get('n'), 0, '时间未到');
+  assert.equal(beats, 0, '节拍未开始');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(h.get('n'), 1, 'after 触发了一次');
+  assert.ok(beats >= 3, `every 在跳（beats=${beats}）`);
+  assert.ok(h.stats().timers >= 2, '定时器已登记');
+  const t1 = beats;
+  h.dispose();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(beats, t1, 'dispose 后定时器不再执行');
+});
+
+await testAsync('定时器连错 5 次 → 熔断停止（写得烂也不拖垮页面）', async () => {
+  faults.reset();
+  const doc = makeDoc();
+  const root = doc.createElement('div');
+  const src = `@page t
+@body
+  txt "活着"
+@done
+@mind
+  state nul = null
+  every 5 {
+    boom()
+  }
+  fn boom { nul.x = 1 }
+@done
+`;
+  const h = mount(src, root, { document: doc, hooks });
+  await new Promise((r) => setTimeout(r, 80));
+  const snap = faults.snapshot();
+  assert.ok(snap.entries.some((e) => /定时器出错/.test(e.msg)), '错误被隔离上报');
+  assert.ok(snap.entries.some((e) => /定时器连续出错 5 次，已熔断停止/.test(e.msg)), '连错 5 次后熔断');
+  const c1 = faults.count;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(faults.count, c1, '熔断后不再产生新故障');
+  assert.ok(findText(root, '活着'), '页面本体继续活着');
+  h.dispose();
+  faults.reset();
+});
+
 /* ================================================================ 翻译器 */
-console.log('\n[6] 翻译成原生 html / css / js');
+console.log('\n[8] 翻译成原生 html / css / js');
 
 test('translate(counter) 三元组内容', () => {
   const t = translate(COUNTER, { sourceName: 'counter.kvm' });
@@ -513,6 +716,27 @@ test('三个演示应用全部可翻译', () => {
   }
 });
 
+test('translate 支持 after / every → __timer 生成', () => {
+  const src = `@page t
+@body
+  txt "x"
+@done
+@mind
+  state n = 0
+  after 100 {
+    n = 1
+  }
+  every 50 {
+    n = n + 1
+  }
+@done
+`;
+  const t = translate(src, { sourceName: 't.kvm' });
+  assert.ok(t.js.includes('__timer(0, 100'), 'after → 一次性定时器');
+  assert.ok(t.js.includes('__timer(1, 50'), 'every → 节拍定时器');
+  assert.ok(t.js.includes('function __timer'), '生成产物自带 __timer 助手（含熔断）');
+});
+
 test('翻译产物是确定性的（两次逐字节相同）', () => {
   const a = translate(COUNTER, { sourceName: 'counter.kvm' });
   const b = translate(COUNTER, { sourceName: 'counter.kvm' });
@@ -522,7 +746,7 @@ test('翻译产物是确定性的（两次逐字节相同）', () => {
 });
 
 /* ================================================================ 路由 */
-console.log('\n[7] 路由与政策');
+console.log('\n[9] 路由与政策');
 
 test('routePage：hash → .kvm 应用名', () => {
   assert.equal(routePage('#/todo.kvm', {}), 'todo.kvm');
@@ -541,7 +765,7 @@ test('版本与词表导出', () => {
 });
 
 /* ================================================================ 启动链路 */
-console.log('\n[8] 虚拟机启动（boot：BIOS → fetch → 编译 → 页面）');
+console.log('\n[10] 虚拟机启动（boot：BIOS → fetch → 编译 → 页面）');
 
 await testAsync('boot 成功：先 BIOS 后页面，fetch 打到 apps/*.kvm', async () => {
   const doc = makeDoc();
@@ -582,6 +806,35 @@ await testAsync('boot 失败：应用 404 → 虚拟机错误页，页面不出�
   assert.ok(!findTag(root, 'h1'), '没有任何页面内容');
 });
 
+await testAsync('boot 解析 @use：依次拉取 .kvm → .kvs → .kvl 后才出页面', async () => {
+  const doc = makeDoc();
+  const root = doc.createElement('div');
+  const files = {
+    'apps/todo.kvm': TODO_RAW,
+    'apps/todo.kvs': read('apps/todo.kvs'),
+    'apps/todo.kvl': read('apps/todo.kvl'),
+  };
+  const calls = [];
+  const handle = await boot(root, {
+    document: doc,
+    delay: 0,
+    page: 'todo.kvm',
+    fetch: async (url) => {
+      calls.push(url);
+      const body = files[url];
+      return body !== undefined
+        ? { ok: true, status: 200, text: async () => body }
+        : { ok: false, status: 404, text: async () => '' };
+    },
+    hooks,
+    autoSweep: false,
+  });
+  assert.ok(handle, '页面挂载成功');
+  assert.deepEqual(calls, ['apps/todo.kvm', 'apps/todo.kvs', 'apps/todo.kvl'], '按引用顺序拉取三个后缀文件');
+  assert.ok(findText(root, '待办'), '合并后页面出现');
+  handle.dispose();
+});
+
 await testAsync('boot 失败：编译错误 → 显示行号，页面不出现', async () => {
   const doc = makeDoc();
   const root = doc.createElement('div');
@@ -599,7 +852,7 @@ await testAsync('boot 失败：编译错误 → 显示行号，页面不出现',
 });
 
 /* ================================================================ 服务器 */
-console.log('\n[9] 服务器：后缀接管');
+console.log('\n[11] 服务器：后缀接管');
 
 async function withServer(fn) {
   const child = spawn(process.execPath, ['server/serve.mjs', '--port', '0'], {
@@ -635,7 +888,7 @@ await testAsync('GET / 返回引导外壳（无页面内容）', async () => {
   });
 });
 
-await testAsync('GET /kvm.js 放行（虚拟机本体）', async () => {
+await testAsync('GET /kvm.js 与内核模块 /kvm/*.js 放行（白名单）', async () => {
   await withServer(async (port) => {
     const res = await fetch(`http://localhost:${port}/kvm.js`);
     assert.equal(res.status, 200);
@@ -643,6 +896,19 @@ await testAsync('GET /kvm.js 放行（虚拟机本体）', async () => {
     const body = await res.text();
     assert.ok(body.includes('KVM_LC'));
     assert.ok(body.includes('boot'));
+    /* 内核分层模块（门面相对导入）也要可达 */
+    for (const mod of ['core', 'mind', 'parser', 'runtime', 'render', 'codegen', 'boot']) {
+      const m = await fetch(`http://localhost:${port}/kvm/${mod}.js`);
+      assert.equal(m.status, 200, `/kvm/${mod}.js 应可达`);
+      assert.match(m.headers.get('content-type'), /javascript/);
+      assert.ok((await m.text()).length > 500, `/kvm/${mod}.js 内容非空`);
+    }
+    /* 白名单之外的 .js 依旧被接管 */
+    const evil = await fetch(`http://localhost:${port}/kvm/evil.js`);
+    assert.equal(evil.status, 404);
+    const outside = await fetch(`http://localhost:${port}/other.js`);
+    assert.equal(outside.status, 404);
+    assert.ok((await outside.text()).includes('接管'));
   });
 });
 
@@ -653,6 +919,25 @@ await testAsync('GET /apps/counter.kvm 以 text/plain 提供（无执行权）',
     assert.match(res.headers.get('content-type'), /text\/plain/);
     const body = await res.text();
     assert.ok(body.startsWith('@page counter'));
+  });
+});
+
+await testAsync('.kvs / .kvl 源码以 text/plain 提供（无执行权）', async () => {
+  await withServer(async (port) => {
+    const s = await fetch(`http://localhost:${port}/apps/todo.kvs`);
+    assert.equal(s.status, 200);
+    assert.match(s.headers.get('content-type'), /text\/plain/);
+    assert.ok((await s.text()).includes('box.card'), '.kvs 内容可达');
+    const l = await fetch(`http://localhost:${port}/apps/todo.kvl`);
+    assert.equal(l.status, 200);
+    assert.match(l.headers.get('content-type'), /text\/plain/);
+    assert.ok((await l.text()).includes('fn doneCount'), '.kvl 内容可达');
+    /* apps/ 之外的同后缀与不存在文件都要被拒 */
+    const outside = await fetch(`http://localhost:${port}/x.kvs`);
+    assert.equal(outside.status, 404);
+    assert.ok((await outside.text()).includes('不合法'));
+    const missing = await fetch(`http://localhost:${port}/apps/nope.kvl`);
+    assert.equal(missing.status, 404);
   });
 });
 

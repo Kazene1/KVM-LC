@@ -3,7 +3,7 @@
  * ---------------------------------------------------------------------
  * 后缀接管政策（在这里强制执行）：
  *   - 仓库与站点里不存在 .html / .css 页面文件 —— 请求一律 404 并说明；
- *   - 任何 .js 只允许内核 /kvm.js（虚拟机本体），其余 .js 一律拒绝；
+ *   - 任何 .js 只允许内核 /kvm.js 与内核模块 /kvm/*.js，其余 .js 一律拒绝；
  *   - 页面只有一种后缀：.kvm（apps/*.kvm，按 text/plain 提供，无执行权）；
  *   - 首页外壳由本服务器生成（不是仓库里的文件），只含根节点 + 引导脚本：
  *     浏览器必须先加载 kvm 虚拟机，页面才会出现。
@@ -19,8 +19,25 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const MIME = {
   '.kvm': 'text/plain; charset=utf-8',
+  '.kvs': 'text/plain; charset=utf-8',
+  '.kvl': 'text/plain; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
 };
+
+/* 三后缀体系：.kvm 页面（替身 html）· .kvs 样式（替身 css）· .kvl 逻辑（替身 js） */
+const APP_EXT = /\.(kvm|kvs|kvl)$/;
+
+/* 内核分层白名单：kvm.js 门面 + kvm/ 目录下的内核模块 */
+const KERNEL_MODULES = new Set(['core', 'mind', 'parser', 'runtime', 'render', 'codegen', 'boot']);
+
+async function serveKernel(dir, file) {
+  try {
+    const data = await fs.readFile(path.join(dir, file));
+    return { status: 200, body: data, type: MIME['.js'], cache: 'no-cache' };
+  } catch {
+    return policyPage(500, '内核缺失', `找不到 ${file} —— 虚拟机内核不完整。`);
+  }
+}
 
 /* ------------------------- 引导外壳（原生最小固件，非网页内容） ------------------------- */
 function shell() {
@@ -77,7 +94,8 @@ function policyPage(status, title, detail) {
 h1{font-size:20px}p{color:#a8a29e;font-size:14px;line-height:1.8;max-width:640px}
 code{color:#fdba74}</style></head>
 <body><h1>⛔ ${title}</h1><p>${detail}</p>
-<p>KVM_LC 的站点里只有三种合法地址：<code>/</code>（引导外壳）、<code>/kvm.js</code>（虚拟机内核）、<code>/apps/*.kvm</code>（应用）。</p>
+<p>KVM_LC 的站点里只有三种合法地址：<code>/</code>（引导外壳）、<code>/kvm.js</code>（虚拟机内核）、
+<code>/apps/*.kvm</code>（页面）与它 <code>@use</code> 的 <code>*.kvs</code>（样式）、<code>*.kvl</code>（逻辑）。</p>
 <p>想看页面？打开 <code>/#/counter.kvm</code> —— 虚拟机先启动，然后才把页面翻译出来。</p>
 </body></html>`;
   return { status, body: Buffer.from(body, 'utf8'), type: 'text/html; charset=utf-8' };
@@ -87,7 +105,7 @@ const TAKEOVER_DETAIL = {
   '.html': '.html 后缀已被 KVM_LC 接管 —— 站点里不再有 HTML 页面，页面一律写成 .kvm，由虚拟机翻译。',
   '.htm': '.htm 后缀已被 KVM_LC 接管 —— 站点里不再有 HTML 页面，页面一律写成 .kvm，由虚拟机翻译。',
   '.css': '.css 后缀已被 KVM_LC 接管 —— 样式写在 .kvm 的 @skin 段里，由虚拟机翻译成原生 CSS。',
-  '.js': '.js 后缀已被 KVM_LC 接管 —— 逻辑写在 .kvm 的 @mind 段里；唯一放行的是虚拟机内核 /kvm.js。',
+  '.js': '.js 后缀已被 KVM_LC 接管 —— 逻辑写在 .kvm 的 @mind 段（或 .kvl）里；只放行虚拟机内核 /kvm.js 与 /kvm/*.js。',
 };
 
 async function route(pathname) {
@@ -101,34 +119,28 @@ async function route(pathname) {
   if (ext === '.html' || ext === '.htm' || ext === '.css') {
     return policyPage(404, '后缀已被接管', TAKEOVER_DETAIL[ext]);
   }
-  if (ext === '.js' && pathname !== '/kvm.js') {
+  if (ext === '.js') {
+    /* 内核白名单：/kvm.js（门面）+ /kvm/<模块>.js（内核分层），其余一律接管 */
+    if (pathname === '/kvm.js') return await serveKernel(ROOT, 'kvm.js');
+    const m = pathname.match(/^\/kvm\/([a-z]+)\.js$/);
+    if (m && KERNEL_MODULES.has(m[1])) return await serveKernel(path.join(ROOT, 'kvm'), `${m[1]}.js`);
     return policyPage(404, '后缀已被接管', TAKEOVER_DETAIL['.js']);
   }
 
-  if (pathname === '/kvm.js') {
-    const file = path.join(ROOT, 'kvm.js');
-    try {
-      const data = await fs.readFile(file);
-      return { status: 200, body: data, type: MIME['.js'], cache: 'no-cache' };
-    } catch {
-      return policyPage(500, '内核缺失', '找不到 kvm.js —— 虚拟机本体不在仓库根目录。');
-    }
-  }
-
-  if (ext === '.kvm') {
+  if (APP_EXT.test(ext)) {
     /* 只允许 apps/ 下的纯文件名，拒绝任何路径穿越 */
     const rel = pathname.replace(/^\/+/, '');
-    if (!/^apps\/[A-Za-z0-9_-]+\.kvm$/.test(rel)) {
-      return policyPage(404, '应用地址不合法', `只允许 apps/纯名字.kvm，收到：<code>${rel}</code>`);
+    if (!/^apps\/[A-Za-z0-9_-]+\.(kvm|kvs|kvl)$/.test(rel)) {
+      return policyPage(404, '应用地址不合法', `只允许 apps/纯名字.kvm / .kvs / .kvl，收到：<code>${rel}</code>`);
     }
     const file = path.join(ROOT, rel);
     if (!file.startsWith(path.join(ROOT, 'apps'))) return policyPage(400, '路径非法', '路径穿越被拒绝。');
     try {
       const data = await fs.readFile(file);
-      /* text/plain：.kvm 直接打开时只有文本，没有任何执行权 */
-      return { status: 200, body: data, type: MIME['.kvm'], cache: 'no-cache' };
+      /* text/plain：源码直接打开时只有文本，没有任何执行权 */
+      return { status: 200, body: data, type: MIME[ext] || MIME['.kvm'], cache: 'no-cache' };
     } catch {
-      return policyPage(404, '应用不存在', `没有这个应用：<code>${rel}</code>`);
+      return policyPage(404, '应用不存在', `没有这个文件：<code>${rel}</code>`);
     }
   }
 

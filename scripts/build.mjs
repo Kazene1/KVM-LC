@@ -2,7 +2,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compileFile } from './kvmc.mjs';
+import { compileFile, loadResolved } from './kvmc.mjs';
 import { verify } from '../kvm.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,7 +17,7 @@ if (!names.length) {
 
 let ok = 0;
 for (const n of names) {
-  const src = await fs.readFile(path.join(APPS, n), 'utf8');
+  const src = await loadResolved(path.join(APPS, n));
   const check = verify(src, n);
   if (!check.ok) {
     console.error(`✗ 预检失败 ${n}:`);

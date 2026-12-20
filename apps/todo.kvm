@@ -1,29 +1,13 @@
 @page todo title="KVM_LC · 待办清单"
-
-@skin
-  stage bg=#0c0a09 fg=#fafaf9 font=ui-monospace,Menlo,Consolas,monospace
-  box.card pad=26 round=18 bg=#1c1917 width=460 shadow="0 12px 32px #00000070"
-  title size=24 weight=800 fg=#fdba74
-  .sub fg=#78716c size=13
-  row.input gap=8
-  row.input field width=100% pad=12 round=10
-  row.input btn pad=12 round=10 bg=#f97316 fg=#1c1917 weight=700
-  list gap=8
-  item pad=14 round=10 bg=#292524 border="1px solid #3f3f46"
-  item .done fg=#4ade80 deco=line-through
-  .task fg=#e7e5e4 size=15 line=1.5
-  .idx fg=#78716c size=12 width=24
-  .ops gap=8 margin="0 0 0 auto"
-  .ops btn pad=6 round=8 bg=#3f3f46 size=12
-  .ops .go bg=#0ea5e9
-  .empty pad=20 align=center fg=#78716c
-  .stat fg=#a8a29e size=13
-@done
+// 三后缀拆分示范：本文件只管结构（替身 .html），
+// 样式在 todo.kvs（替身 .css）、逻辑在 todo.kvl（替身 .js）。
+@use todo.kvs
+@use todo.kvl
 
 @body
   box cls=card
     title lvl=2 "待办 {{ doneCount() }}/{{ len(items) }}"
-    txt cls=sub "输入任务后按回车或点「加入」。数据、结构、样式全部在同一个 .kvm 里。"
+    txt cls=sub "输入任务后按回车或点「加入」。数据、结构、样式全部在自有语法里。"
     row cls=input
       field bind=draft hint="要做什么？" on:enter=add
       btn on:tap=add "加入"
@@ -48,38 +32,4 @@
                   btn cls=go on:tap=toggle(i) "完成"
                   btn on:tap=del(i) "删除"
     txt cls=stat "共 {{ len(items) }} 项 · 已完成 {{ doneCount() }} · 剩下 {{ len(items) - doneCount() }}"
-@done
-
-@mind
-  state items = []
-  state draft = ""
-
-  fn add {
-    let t = trim(draft)
-    if t == "" {
-      toast("先写点什么再加入")
-      return
-    }
-    items = push(items, { text: t, done: false })
-    draft = ""
-    toast("已加入：" + t)
-  }
-
-  fn toggle(i) {
-    items[i].done = not items[i].done
-  }
-
-  fn del(i) {
-    items = remove(items, i)
-  }
-
-  fn doneCount {
-    let n = 0
-    for it in items {
-      if it.done {
-        n = n + 1
-      }
-    }
-    return n
-  }
 @done

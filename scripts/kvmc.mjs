@@ -8,10 +8,20 @@
  */
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { translate, assemble, KvmError } from '../kvm.js';
+import { translate, assemble, resolveUses, KvmError } from '../kvm.js';
+
+/** 读取 .kvm 页面并解析其 @use（.kvs / .kvl 与页面同目录）。 */
+export async function loadResolved(srcPath) {
+  const raw = await fs.readFile(srcPath, 'utf8');
+  const dir = path.dirname(srcPath);
+  return resolveUses(raw, {
+    sourceName: path.basename(srcPath),
+    read: async (name) => fs.readFile(path.join(dir, name), 'utf8'),
+  });
+}
 
 export async function compileFile(srcPath, outDir) {
-  const source = await fs.readFile(srcPath, 'utf8');
+  const source = await loadResolved(srcPath);
   const name = path.basename(srcPath, '.kvm');
   const triple = translate(source, { sourceName: path.basename(srcPath) });
   const html = assemble(triple);

@@ -1,0 +1,392 @@
+# KVM_LC 使用教学（TUTORIAL）
+
+从零学会用 KVM_LC 写网页。全程只用**自有后缀**（`.kvm` / `.kvs` / `.kvl`）和
+**自有词表**——不写一行原生 html / css / js；写出来的东西全部由 **kvm 虚拟机**
+翻译成浏览器认识的原生页面。
+
+```bash
+npm test          # 先跑测试，看到「全部测试通过」再开始
+npm run serve     # 打开 http://localhost:8080
+```
+
+---
+
+## 第 1 课：认识虚拟机（页面必须先穿过它）
+
+打开 `http://localhost:8080`，你会依次看到：
+
+1. **引导外壳**：服务器发回的最小空壳（仓库里没有 `.html` 文件，外壳是生成的）；
+2. **KVM BIOS**：虚拟机自检画面（核心 / 分析器 / 渲染器三步）；
+3. **页面**：虚拟机 `fetch` 到 `apps/counter.kvm`，编译、渲染，页面才诞生。
+
+记住这条铁律：**源码没有执行权**。服务器把 `.kvm` 当纯文本给（`text/plain`），
+只有虚拟机有权读它、编译它、把它画成原生 DOM。`.html` / `.css` 后缀在站点上
+一律 404「已被接管」，`.js` 只放行虚拟机本体。
+
+---
+
+## 第 2 课：第一个页面
+
+新建 `apps/hello.kvm`（服务器只认 `apps/` 下的纯名字）：
+
+```text
+@page hello title="你好，KVM_LC"
+
+@body
+  box cls=card
+    title lvl=1 "你好，{{ name }}！"
+    txt "这一页从 .kvm 翻译而来。"
+@done
+```
+
+- `@page` 是单行：页面名 + 可选 `title`；
+- `@body` 是**缩进树**：一级缩进一个层级（空格，禁 Tab）；
+- `{{ name }}` 是插值——现在还没有 `name`，先写死字符串也行：
+  把那行改成 `title lvl=1 "你好，KVM_LC！"`；
+- 每个段落用 `@done` 收尾。
+
+访问 `http://localhost:8080/#/hello.kvm` 看效果。
+
+**原生标签一律不认**：`div`、`h1`、`input` 写进 `@body` 会直接报错
+「不认原生标签」——这是特性，不是 bug。
+
+---
+
+## 第 3 课：样式 @skin（自有样式词）
+
+在 `hello.kvm` 里加一段（放在 `@body` 前后都行）：
+
+```text
+@skin
+  stage bg=#0f172a fg=#e2e8f0 font=ui-monospace,Menlo,monospace
+  box.card pad=28 round=18 bg=#111c2e width=460 shadow="0 12px 32px #00000060"
+  title size=26 weight=800 fg=#7dd3fc
+  txt fg=#94a3b8 size=14
+@done
+```
+
+规则：
+
+- 每行 = 选择器 + 一串 `词=值`；词表见附录 A（`pad` `bg` `fg` `size` `round`…）；
+- 裸值不能带空格（`width=50%`），带空格要加引号（`shadow="0 2px 8px #0008"`）；
+- 纯数字对像素属性自动补 `px`（`pad=28` → `padding:28px`）；
+- 选择器也只认自有标签（`box.card`、`.类名`、`#id`、后代 `box .card`）。
+
+这些词最后被翻成原生 CSS 注入 `<style>`——浏览器看到的是标准 CSS，
+但你的源码里没有一个 CSS 属性名。
+
+---
+
+## 第 4 课：逻辑 @mind（状态与动作）
+
+```text
+@mind
+  state name = "世界"
+  state count = 0
+
+  fn hello {
+    toast("你好，" + name + "！")
+  }
+
+  fn add {
+    count = count + 1
+  }
+@done
+```
+
+- `state` 只能写在 `@mind` 顶层；它是**信号**——谁读它、谁就随它更新；
+- `fn` 是动作；语句**一行一条**（没有分号）；
+- 运算词：`and or not is isnt`（`== !=` 是友好别名）；字符串拼接用 `+`；
+- 内建函数：`len str num upper trim join push remove has keys values
+  min max abs floor ceil range now title toast goto …`（附录 A）；
+- `push` / `remove` **返回新数组**（配合 copy-on-write，反应式模型靠新引用触发更新）。
+
+把插值和状态接起来：
+
+```text
+@body
+  box.cls
+    title lvl=1 "你好，{{ name }}！"
+    txt "count = {{ count }}"
+    btn on:tap=add "点我 +1"
+@done
+```
+
+---
+
+## 第 5 课：交互（事件、绑定、钩子）
+
+```text
+@body
+  col cls=card
+    field bind=name hint="输入你的名字"
+    btn on:tap=hello "打招呼"
+    txt "count = {{ count }}"
+    btn on:tap=add "+1"
+    btn on:tap=reset "清零"
+@done
+
+@mind
+  state name = "世界"
+  state count = 0
+
+  fn hello { toast("你好，" + name + "！") }
+  fn add { count = count + 1 }
+  fn reset { count = 0 }
+@done
+```
+
+- 事件词：`on:tap`（点击）、`on:type`（输入）、`on:change`、`on:enter`（回车）、
+  `on:focus`、`on:blur`；值是**调用式**，`inc` 等价 `inc()`，也可 `add(2)` 带参；
+- `bind=状态名`：输入框 ↔ 状态双向同步（field/area 绑 `value`，check 绑 `checked`）；
+- 钩子：`toast("…")` 弹提示、`title("…")` 改标签页标题、`goto("todo.kvm")` 换页面。
+
+---
+
+## 第 6 课：条件与列表（when / for）
+
+```text
+@body
+  box.cls
+    title lvl=2 "待办 {{ doneCount() }}/{{ len(items) }}"
+    row cls=input
+      field bind=draft hint="要做什么？" on:enter=add
+      btn on:tap=add "加入"
+    when len(items) == 0
+      txt cls=empty "还没有任务"
+    else
+      list
+        for it, i in items
+          item
+            when it.done
+              row
+                txt cls="task done" "{{ it.text }}"
+                btn on:tap=toggle(i) "恢复"
+            else
+              row
+                txt cls=task "{{ it.text }}"
+                btn on:tap=toggle(i) "完成"
+                btn on:tap=del(i) "删除"
+@done
+```
+
+- `when 表达式` + 可换行的 `else`（同缩进）；
+- `for 变量, 序号 in 表达式`；`i` 是可选序号变量；
+- **copy-on-write**：`items[i].done = not items[i].done` 会换新引用，
+  列表随之整体重建——这不是低效，是反应式模型的确定性来源；
+- `push(items, x)` / `remove(items, i)` 返回新数组，赋回 `items` 才生效。
+
+---
+
+## 第 7 课：三后缀拆分 @use（大项目第一步）
+
+小页面一个 `.kvm` 写完（结构+样式+逻辑都在里面）；页面变大后拆成三个后缀：
+
+**`apps/shop.kvm`**（结构，替身 html）：
+
+```text
+@page shop title="商店"
+@use shop.kvs
+@use shop.kvl
+
+@body
+  box.cls
+    title lvl=1 "商店 · {{ len(goods) }} 件"
+    list
+      for g in goods
+        item on:tap=pick(g) "{{ g.name }} — {{ g.price }}"
+@done
+```
+
+**`apps/shop.kvs`**（样式，替身 css）——**直接写 @skin 段体，不用写标记**：
+
+```text
+box.cls pad=24 round=16 bg=#111c2e
+list gap=8
+item pad=14 round=10 bg=#1e293b fg=#e2e8f0
+```
+
+**`apps/shop.kvl`**（逻辑，替身 js）——**直接写 @mind 段体**：
+
+```text
+state goods = [
+  { name: "键盘", price: 299 },
+  { name: "鼠标", price: 99 }
+]
+state picked = null
+
+fn pick(g) {
+  picked = g
+  toast("你选了 " + g.name)
+}
+```
+
+规则：
+
+- `@use 名字.kvs` / `@use 名字.kvl`——只能是**纯名字**（不许带路径），相对页面目录；
+- 引入的文件可以再 `@use`（链式）；**循环引入会被拒绝**；最多 5 层；
+- 也可以写成带标记的完整文件（`@skin … @done`），虚拟机原样合并；
+- 打开页面时虚拟机按引用顺序拉取：`.kvm` → `.kvs` → `.kvl`（测试里可看到这个顺序）；
+- `node scripts/build.mjs` / `npm run kvmc` 会自动解析 `@use` 再编译。
+
+多个页面可以 `@use` **同一个** `.kvs`（公共皮肤）或 `.kvl`（公共逻辑）——
+这就是 KVM_LC 的“共享组件库”雏形。
+
+---
+
+## 第 8 课：定时器 after / every
+
+```text
+@mind
+  state tick = 0
+
+  after 1000 {
+    toast("一秒钟过去了")
+  }
+
+  every 500 {
+    tick = tick + 1
+  }
+@done
+```
+
+- `after 毫秒 { … }` 一次性；`every 毫秒 { … }` 节拍；
+- **全部登记在虚拟机名下**：页面销毁（换页 / dispose）时一律清理，绝不留后台回调；
+- 块内出错被隔离上报；**连续 5 次出错该定时器熔断停止**——写得烂也不会拖垮页面。
+
+---
+
+## 第 9 课：写错了会怎样（故障内核）
+
+KVM_LC 的兜底哲学：**坏掉的永远只是局部，页面本体继续活着。**
+
+| 你写错了… | 虚拟机怎么办 |
+| --- | --- |
+| 事件里访问 `null` 字段 | 报错隔离，页面继续；右下角 ⚡ 提示；连错 10 次该按钮停用 |
+| 绑定里写了个自触发的表达式 | 更新风暴 500 轮熔断：回收源头效果，页面不死循环 |
+| 渲染效果反复抛错 | 连错 8 次该效果回收（这一处 UI 停更，别处照常） |
+| 定时器里一直报错 | 连错 5 次该定时器停止 |
+| 页面结构臃肿到 10 万效果 | 80% 预警；超限**受控拒绝**（清晰错误页），浏览器不会卡死 |
+| 页面离场 | dispose 清空状态、效果、作用域、定时器；boot 每 30 秒再自动清扫一次 |
+
+自查账本：
+
+```js
+// 浏览器控制台（页面已挂载时）
+KVM.faults.snapshot()        // { count, entries[] } 最近故障
+document.querySelector('#kvm-root') && window.__kvmHandle?.stats()
+// → { states, effectsAlive, scopes, timers, flushes, elementsCreated, domNodes, faults, … }
+window.__kvmHandle?.sweep()  // 手动泄漏清扫
+```
+
+编译期错误（拼错词、缺 `@done`、原生标签…）永远走**另一条路**：
+带 `源名:行:列` 的 `KvmError`，404/编译失败时虚拟机画错误页，页面不出现。
+
+---
+
+## 第 10 课：大型项目组织与可维护性
+
+**1. 页面按三后缀拆**（第 7 课）：结构 / 样式 / 逻辑分离，公共部分抽成共享
+`.kvs` / `.kvl` 被多个页面 `@use`。
+
+**2. 应用目录约定**：
+
+```
+apps/
+  home.kvm  home.kvs  home.kvl      # 首页
+  shop.kvm  shop.kvs  shop.kvl      # 商店
+  shared/base.kvs                   # 公共皮肤（@use shared/base.kvs —— 名字须纯名，
+                                    #  实际放根目录或与页面同级，见下）
+```
+
+> `@use` 只收纯名字（防路径穿越），所以共享文件与页面**同放 `apps/` 根**，
+> 用前缀区分（`shared-base.kvs`）。
+
+**3. 内核本身也是分层维护的**（改内核时看这里）：
+
+```
+kvm/core.js     词表与故障内核         ← 加标签/样式词在这里
+kvm/mind.js     语言词法+语法          ← 加语句/运算符在这里
+kvm/parser.js   分段/@use/检查         ← 加段落规则在这里
+kvm/runtime.js  解释器（DOM 无关）     ← 加运行语义在这里
+kvm/render.js   自研渲染器             ← 加渲染行为在这里
+kvm/codegen.js  离线翻译器             ← 导出通道，与运行期同 IR 同语义
+kvm/boot.js     启动/路由/KVM 门面
+kvm.js          门面：只做 re-export
+```
+
+依赖单向：`core → mind → parser → {runtime, render, codegen} → boot`，无环。
+服务器按**白名单**只放行这 8 个内核文件（`/kvm.js` + `/kvm/*.js`）。
+
+**4. 改语言的正确姿势**：词表（标签/样式词/事件/内建函数）都在 `core.js` 集中
+声明；新语法走 mind（解析）→ parser（检查）→ runtime（执行）→ codegen（导出）
+四件套，**每加一个语义都有测试位**（`test/run.mjs` 按层分节，直接复制相邻用例）。
+
+**5. 质量闸门**：`npm test`（66 用例）+ `npm run build`（确定性产物，两次逐字节
+相同）。CI/提交前跑这两条即可。
+
+---
+
+## 第 11 课：导出与部署
+
+站点运行永远走虚拟机；`dist/` 只是**翻译出口**（真要给别人一个双击即开的
+原生 HTML 时用）：
+
+```bash
+node scripts/kvmc.mjs apps/shop.kvm -o dist   # 单个页面（自动解析 @use）
+npm run build                                  # 全部应用 → dist/
+```
+
+产物是真正的原生 html/css/js 单文件（`text/html`），但**仓库与服务器仍然拒绝
+一切 `.html`**——出口和站点是两回事。
+
+```js
+// 编程接口
+import { KVM } from './kvm.js';
+const triple = KVM.translate(src);   // { html, css, js } 确定性三元组
+const file = KVM.assemble(triple);   // 单文件 HTML 字符串
+```
+
+---
+
+## 附录 A：词表速查
+
+**自有标签**（14）：`stage` `box` `row` `col` `txt` `title` `btn` `field`
+`area` `check` `list` `item` `img` `link`
+（→ 原生 `div/span/h1..h6/button/input/textarea/ul/li/img/a`，全部带 `.kvm-*` 类）
+
+**样式词**（26）：`pad` `margin` `gap` `bg` `fg` `size` `weight` `track`
+`width` `height` `round` `border` `shadow` `align` `valign` `justify`
+`flow` `opacity` `z` `cursor` `line` `over` `font` `deco` `rotate`
+
+**属性**：`id` `cls` `src` `href` `alt` `hint` `type` `lvl` `bind` `show`
+
+**事件**：`on:tap` `on:type` `on:change` `on:enter` `on:focus` `on:blur`
+
+**语句关键字**：`state` `let` `fn` `if` `else` `for` `in` `return` `after` `every`
+
+**运算词**：`and` `or` `not` `is` `isnt`（别名 `==` `!=`）+ `+ - * / % < <= > >=`
+
+**内建函数**：`log` `len` `str` `num` `upper` `lower` `trim` `join` `push`
+`remove` `has` `keys` `values` `now` `min` `max` `abs` `floor` `ceil` `round`
+`range` `title` `toast` `goto`
+
+**段落标记**：`@page` `@skin` `@body` `@mind` `@use` `@done`（`//` 注释）
+
+---
+
+## 附录 B：常见错误对照
+
+| 报错/现象 | 原因 | 修法 |
+| --- | --- | --- |
+| `这里应该以 @use / @page … 开头` | 段外写了内容，或 `.kvs` 裸段体被直接 parse | 检查段落标记与 `@done`；先 `resolveUses` |
+| `@use 还没有解析` | 直接 parse 了含 `@use` 的源码 | 用 `KVM.resolveUses(src, {read})`；boot/kvmc 已内置 |
+| `@use 只能引入 .kvs 或 .kvl` | 引了 `.js`/`.kvm` 或带路径的名字 | 改成同目录纯名字 `.kvs`/`.kvl` |
+| `@use 循环引入` | 文件互相引 | 打破环 |
+| `不认原生标签 div` | `@body` 写了原生标签 | 换自有标签（附录 A） |
+| `未知样式词` | `@skin` 用了词表外的词 | 查附录 A；原生 CSS 属性名一律不认 |
+| `带空格的值要用引号包起来` | `shadow=0 2px …` | `shadow="0 2px …"` |
+| `语句之间需要换行` | 一行写了两条语句 | mind 一行一条 |
+| `执行超出步数上限` | 死循环/自增风暴 | 检查绑定是否自触发；虚拟机也会熔断兜底 |
+| 页面右下角 ⚡ 浮层 | 运行期故障（被兜底了） | 看消息与 `faults.snapshot()` 定位 |
+| `状态 xxx 不存在` | dispose 后再操作句柄，或拼错状态名 | 换页后旧句柄已失效属设计；检查拼写 |
