@@ -199,6 +199,32 @@ KVM.CAPS / KVM.CAP_GATE     // 能力表（唯一事实源）与 函数→能力
 | 能力审计 | `stats().caps` | 每次浏览器功能调用按函数记账（含被拒绝的尝试），页面可自查 |
 | 长按 / 新窗口 | 渲染器合成 | `on:long` 500ms 才触发；`new=1` 强制 `_blank + noopener`，页面拿不到原窗句柄 |
 
+## 原生级表达力与兜底加固（v0.5）
+
+**原生 HTML/CSS/JS 能做的，KVM_LC 也能做**（全部经虚拟机翻译，页面零原生语法）：
+
+| 原生能力 | KVM_LC 写法 |
+| --- | --- |
+| Canvas 绘图 | `board` 标签 + `boardClr/boardPen/boardLine/boardBox/boardFill/boardDot/boardTxt`（页面拿不到裸 ctx）+ `boardX/boardY` 指针相对坐标 |
+| 文件拖放 | `drag=表达式` 载荷 · `on:drag` 拖起 · `on:drop` 放下（自动允许 drop）· `dropped()` 取载荷 · `on:over/out` 拖拽悬停反馈 |
+| 快捷键 | `hotkey("ctrl+s", 处理函数)`（虚拟机登记，dispose 全回收）· 元素级 `on:key=fn key="Escape"` |
+| 滚动/右键/窗口 | `on:scroll` · `on:right`（自动接管右键菜单）· `on:resize`（挂 window，随页面回收） |
+| 指针绘制 | `on:move`（元素内移动）+ `mouseX()/mouseY()` |
+| 音频 | `aud` 标签（`auto/mute/loop`） |
+| 动画 | `anim=spin/fadein/slidein/slideup/pulse/bounce/shake/pop/zoom` + `dur=2s` `delay` `ease`（keyframes 内核自带） |
+| 响应式 | 选择器修饰词 `wide`（≥768px）/ `narrow`（<768px），可与 `hover/focus/active` 叠加 |
+
+**兜底再加固（写烂了、有泄漏、有安全问题也冲不破）**：
+
+| 防线 | 行为 |
+| --- | --- |
+| 原型链保护 | `__proto__ / constructor / prototype` 在**读、写、字面量、赋值路径**四路拦截（编译期 + 运行期 + 导出通道三层），页面摸不到原型链 |
+| DOM 元素上限 | 20 000 个（运行期与导出通道都计数），超限受控报错而非浏览器卡死 |
+| 产物转义 | 页面字符串含 `</style> / </script> / <!--` 时产物自动转义，破不了单文件文档结构 |
+| 网络护栏 | HTTP **15 秒超时自动中止**（悬挂请求不吃内存）+ **32 路并发上限**，失败走受控回调 |
+| 指针/快捷键/画笔清理 | window 监听、hotkey、拖放状态、画笔缓存全部登记，页面 dispose 一律回收 |
+| 既有兜底 | 故障日志 300 条封顶、字符串 100 万字符、数组 10 万项、定时器 1000 个、`while` 10000 轮、效果 10 万配额（见 v0.4） |
+
 ## 故障内核：写得烂也兜底（v0.2）
 
 页面代码可以写得很烂，坏掉的永远只是局部 —— 虚拟机负责兜底：

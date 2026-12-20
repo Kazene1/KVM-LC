@@ -109,24 +109,36 @@ export function createCapEnv(needs, ctx) {
       if (name) ctx.defer(() => ctx.callFn(name, [strOf(msg)]));
       else ctx.warn(`网络请求失败：${msg}`);
     };
-    fns.httpGet = (url, ok, bad) => {
-      const u = checkHttpUrl(url);
-      fetchOrThrow()(u, { method: 'GET' })
-        .then((r) => r.text().then((t) => done(ok, [t, r.status])))
-        .catch((e) => failCb(bad, e && e.message || e));
+    /* 网络护栏：15 秒超时（悬挂请求不再吃内存）+ 32 路并发上限 */
+    let pending = 0;
+    const doHttp = (u, init, ok, bad) => {
+      if (pending >= 32) {
+        failCb(bad, '并发网络请求超过 32 个上限');
+        return true;
+      }
+      pending++;
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      let timedOut = false;
+      const timer = ctrl ? setTimeout(() => { timedOut = true; ctrl.abort(); }, 15000) : null;
+      fetchOrThrow()(u, ctrl ? Object.assign({}, init, { signal: ctrl.signal }) : init)
+        .then((r) => r.text().then((t) => {
+          if (timer) clearTimeout(timer);
+          pending--;
+          done(ok, [t, r.status]);
+        }))
+        .catch((e) => {
+          if (timer) clearTimeout(timer);
+          pending--;
+          failCb(bad, timedOut ? '网络请求超时（15 秒已中止）' : (e && e.message || e));
+        });
       return true;
     };
-    fns.httpPost = (url, body, ok, bad) => {
-      const u = checkHttpUrl(url);
-      fetchOrThrow()(u, {
-        method: 'POST',
-        headers: { 'content-type': 'text/plain;charset=utf-8' },
-        body: strOf(body),
-      })
-        .then((r) => r.text().then((t) => done(ok, [t, r.status])))
-        .catch((e) => failCb(bad, e && e.message || e));
-      return true;
-    };
+    fns.httpGet = (url, ok, bad) => doHttp(checkHttpUrl(url), { method: 'GET' }, ok, bad);
+    fns.httpPost = (url, body, ok, bad) => doHttp(checkHttpUrl(url), {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain;charset=utf-8' },
+      body: strOf(body),
+    }, ok, bad);
   }
 
   /* ---- clip：剪贴板 ---- */
@@ -385,20 +397,26 @@ function storeKeys() {
   }
   return out;
 }
+var __httppending = 0;
+function __httpdo(u, init, ok, bad) {
+  if (__httppending >= 32) { var nb = __fnname(bad); if (nb) __capctx.defer(function () { __capctx.call(nb, ['并发网络请求超过 32 个上限']); }); else __capctx.warn('并发网络请求超过 32 个上限'); return true; }
+  __httppending++;
+  var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  var timedOut = false;
+  var timer = ctrl ? setTimeout(function () { timedOut = true; ctrl.abort(); }, 15000) : null;
+  var fin = function (fn) { if (timer) clearTimeout(timer); __httppending--; fn(); };
+  fetch(u, ctrl ? Object.assign({}, init, { signal: ctrl.signal }) : init)
+    .then(function (r) { return r.text().then(function (t) { fin(function () { __capctx.defer(function () { __capctx.call(__fnname(ok), [t, r.status]); }); }); }); })
+    .catch(function (e) { fin(function () { var n = __fnname(bad); var msg = timedOut ? '网络请求超时（15 秒已中止）' : String(e && e.message || e); if (n) __capctx.defer(function () { __capctx.call(n, [msg]); }); else __capctx.warn('网络请求失败：' + msg); }); });
+  return true;
+}
 function httpGet(url, ok, bad) {
   if (typeof fetch !== 'function') throw new Error('浏览器不提供网络能力（net 能力不可用）');
-  var u = __httpurl(url);
-  fetch(u, { method: 'GET' }).then(function (r) { return r.text().then(function (t) { __capctx.defer(function () { __capctx.call(__fnname(ok), [t, r.status]); }); }); })
-    .catch(function (e) { var n = __fnname(bad); if (n) __capctx.defer(function () { __capctx.call(n, [String(e && e.message || e)]); }); else __capctx.warn('网络请求失败：' + e); });
-  return true;
+  return __httpdo(__httpurl(url), { method: 'GET' }, ok, bad);
 }
 function httpPost(url, body, ok, bad) {
   if (typeof fetch !== 'function') throw new Error('浏览器不提供网络能力（net 能力不可用）');
-  var u = __httpurl(url);
-  fetch(u, { method: 'POST', headers: { 'content-type': 'text/plain;charset=utf-8' }, body: String(body == null ? '' : body) })
-    .then(function (r) { return r.text().then(function (t) { __capctx.defer(function () { __capctx.call(__fnname(ok), [t, r.status]); }); }); })
-    .catch(function (e) { var n = __fnname(bad); if (n) __capctx.defer(function () { __capctx.call(n, [String(e && e.message || e)]); }); else __capctx.warn('网络请求失败：' + e); });
-  return true;
+  return __httpdo(__httpurl(url), { method: 'POST', headers: { 'content-type': 'text/plain;charset=utf-8' }, body: String(body == null ? '' : body) }, ok, bad);
 }
 function clipWrite(s) {
   var c = typeof navigator !== 'undefined' && navigator.clipboard;

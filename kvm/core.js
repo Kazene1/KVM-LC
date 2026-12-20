@@ -23,9 +23,16 @@ export const VERSION = '0.2.0';
 export const ATTR_ALIAS = {
   off: 'disabled', lock: 'readonly',
   tip: 'title', lines: 'rows', auto: 'autoplay', mute: 'muted',
+  w: 'width', h: 'height', /* board/vid 的像素尺寸属性 */
 };
 /* 布尔属性：真值 = 写入（空串），假值 = 移除 */
 export const BOOL_ATTRS = new Set(['off', 'new']);
+
+/* 原型链保护：这三个键在 读/写/字面量/赋值路径 上一律拒绝（防原型污染与逃逸） */
+export const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/* DOM 元素总量上限：写烂的页面也别想把浏览器拖垮 */
+export const MAX_NODES = 20000;
 
 /* —— 资源配额（隔离护栏：再烂的页面也冲不破这些上限） —— */
 export const MAX_STR = 1000000;    // 单个字符串上限（防 s=s+s 膨胀炸弹）
@@ -66,6 +73,8 @@ export const TAGS = {
   trow:  { native: 'tr', cls: 'kvm-trow' },
   tcell: { native: 'td', cls: 'kvm-tcell' },  // head=1 → th（见 nativeTagOf）
   vid:   { native: 'video', cls: 'kvm-vid', void: true, init: { controls: '' } },
+  aud:   { native: 'audio', cls: 'kvm-aud', void: true, init: { controls: '' } },
+  board: { native: 'canvas', cls: 'kvm-board', void: true },
 };
 
 export const NATIVE_TAG_HINT = new Set([
@@ -118,6 +127,11 @@ export const SKIN_PROPS = {
   sel:     { css: 'user-select' },
   cols:    { css: 'grid-template-columns', special: 'cols' },
   bgimg:   { css: 'background-image', special: 'bgimg' },
+  /* —— v0.5 动画（预设 keyframes 由内核自带） —— */
+  anim:    { css: 'animation-name', special: 'anim' },
+  dur:     { css: 'animation-duration', special: 'dur' },
+  delay:   { css: 'animation-delay', special: 'dur' },
+  ease:    { css: 'animation-timing-function' },
 };
 
 /* 事件词表：自有事件名 → 原生事件名 */
@@ -132,6 +146,13 @@ export const EVENTS = {
   over: 'pointerover',
   out: 'pointerout',
   long: '__long__',   // 长按（渲染器合成：按下 500ms）
+  move: 'pointermove', // 元素内指针移动（画板连续绘制）
+  scroll: 'scroll',    // 元素滚动（列表懒加载等）
+  right: 'contextmenu', // 右键（虚拟机自动接管菜单）
+  resize: '__resize__', // 窗口尺寸变化（挂 window，随页面回收）
+  key: '__key__',      // 按键（必须配 key="..." 过滤）
+  drag: 'dragstart',   // 拖动开始（配 drag=表达式 载荷）
+  drop: 'drop',        // 放置（虚拟机自动允许 drop 并记录载荷，dropped() 取）
 };
 
 /* 内核默认样式（VM 注入，先于页面 @skin） */
@@ -155,6 +176,18 @@ export const KERNEL_CSS = `
 .kvm-vid{max-width:100%;box-sizing:border-box}
 .kvm-link{color:#60a5fa}
 .kvm-img{max-width:100%}
+.kvm-aud{max-width:100%;box-sizing:border-box}
+.kvm-board{display:block;box-sizing:border-box;background:#0b1220}
+/* v0.5 动画预设（anim=名字 配 dur=毫秒） */
+@keyframes kvm-fadein{from{opacity:0}to{opacity:1}}
+@keyframes kvm-slidein{from{opacity:0;transform:translateX(-24px)}to{opacity:1;transform:none}}
+@keyframes kvm-slideup{from{opacity:0;transform:translateY(24px)}to{opacity:1;transform:none}}
+@keyframes kvm-pulse{0%,100%{opacity:1}50%{opacity:.55}}
+@keyframes kvm-bounce{0%,100%{transform:translateY(0)}50%{transform:translateY(-10px)}}
+@keyframes kvm-spin{to{transform:rotate(360deg)}}
+@keyframes kvm-shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+@keyframes kvm-pop{0%{transform:scale(.85);opacity:0}100%{transform:scale(1);opacity:1}}
+@keyframes kvm-zoom{0%{transform:scale(.5);opacity:0}100%{transform:scale(1);opacity:1}}
 `.trim();
 
 export function nativeTagOf(node) {

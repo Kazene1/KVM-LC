@@ -2,10 +2,10 @@
  * KVM_LC · 翻译器：同一份 IR → 原生三元组 { html, css, js }（导出通道）
  * 从内核单文件按层拆出；公共 API 统一经 kvm.js 门面导出。
  * ================================================================== */
-import { fail, TAGS, ATTR_ALIAS, BOOL_ATTRS, nativeTagOf } from './core.js';
+import { fail, TAGS, ATTR_ALIAS, BOOL_ATTRS, BLOCKED_KEYS, nativeTagOf } from './core.js';
 
 /* 高阶内建：参数位允许传函数名（map/filter/sortBy） */
-const HO = { map: 1, filter: 1, sortBy: 1 };
+const HO = { map: 1, filter: 1, sortBy: 1, hotkey: 1 };
 import { parse, isBuiltin } from './parser.js';
 import { lvalueRoot, lvaluePath } from './mind.js';
 import { CAPS_PRELUDE_SRC, CAP_GATE } from './caps.js';
@@ -26,6 +26,7 @@ function staticInfo(node) {
     if (a.kind !== 'static') continue;
     if (a.name === 'cls') { if (a.value) cls += ' ' + a.value; continue; }
     if (a.name === 'lvl') continue; // lvl 只决定标签级别，不写进属性
+    if (a.name === 'drag') continue; // drag 单独接线（拖放载荷）
     if (a.name === 'new') {
       if (a.value == 1) { attrs.target = '_blank'; attrs.rel = 'noopener'; }
       continue;
@@ -181,8 +182,10 @@ function genExpr(e, g) {
       fail(`未知一元运算 ${e.op}`, e.line, 1, g.prog.sourceName);
       break;
     }
-    case 'mem': return `(${genExpr(e.obj, g)}).${e.key}`;
-    case 'idx': return `(${genExpr(e.obj, g)})[${genExpr(e.idx, g)}]`;
+    case 'mem':
+      if (BLOCKED_KEYS.has(e.key)) fail(`禁止访问原型链属性 ${e.key}`, e.line, 1, g.prog.sourceName);
+      return `(${genExpr(e.obj, g)}).${e.key}`;
+    case 'idx': return `__idx(${genExpr(e.obj, g)}, ${genExpr(e.idx, g)})`;
     case 'arr': return `[${e.items.map((x) => genExpr(x, g)).join(', ')}]`;
     case 'obj': return `({${e.pairs.map(([k, v]) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : q(k)}: ${genExpr(v, g)}`).join(', ')}})`;
     default:
@@ -319,8 +322,16 @@ function genNode(node, g, P, B, Ws, out) {
   out.push(`AP(${P}, ${B}, ${t});`);
 
   const staticCls = info.cls;
+  /* 拖动载荷：drag=表达式 → draggable + dragstart 记录 */
+  const dragInfo = node.attrs.find((x) => x.name === 'drag');
+  if (dragInfo) {
+    out.push(`${t}.setAttribute('draggable', 'true');`);
+    const pExpr = dragInfo.kind === 'static' ? q(String(dragInfo.value)) : genCompose(dragInfo.parts, g);
+    out.push(`${t}.addEventListener('dragstart', function(ev){ var p = ${pExpr}; __drag.payload = p; try { if (ev.dataTransfer) { ev.dataTransfer.setData('text/kvm', p); ev.dataTransfer.effectAllowed = 'copy'; } } catch (e) {} });`);
+  }
   for (const a of node.attrs) {
     if (a.kind === 'dyn') {
+      if (a.name === 'drag') continue; // drag 载荷在 dragstart 时求值
       if (a.name === 'cls') {
         out.push(`Ws.push(mk(function(){ const v = ${genCompose(a.parts, g)}; const b = ${q(staticCls)}; ${t}.className = v ? b + ' ' + v : b; }));`);
       } else if (a.name === 'new') {
@@ -342,7 +353,26 @@ function genNode(node, g, P, B, Ws, out) {
       if (!g.prog.stateSet.has(a.state)) fail(`bind 的状态 ${a.state} 不存在`, a.line, 1, g.prog.sourceName);
       out.push(`Ws.push(__bind(${t}, G.${a.state}, ${node.tag === 'check'}));`);
     } else if (a.kind === 'on') {
-      out.push(`ON(${t}, ${q(a.ev)}, function(){ ${genCallStmt(a.call, g)} });`);
+      if (a.ev === 'drop') {
+        const hasOver = node.attrs.some((x) => x.kind === 'on' && x.ev === 'over');
+        const hasOut = node.attrs.some((x) => x.kind === 'on' && x.ev === 'out');
+        out.push(`${t}.addEventListener('dragover', function(ev){ ev.preventDefault(); });`);
+        out.push(`${t}.addEventListener('drop', function(ev){ ev.preventDefault(); var p = ''; try { if (ev.dataTransfer) p = ev.dataTransfer.getData('text/kvm') || ''; } catch (e) {} __drag.payload = p; ${genCallStmt(a.call, g)} });`);
+        if (hasOver) {
+          const overE = node.attrs.find((x) => x.kind === 'on' && x.ev === 'over');
+          out.push(`${t}.addEventListener('dragover', function(){ ${genCallStmt(overE.call, g)} });`);
+        }
+        if (hasOut) {
+          const outE = node.attrs.find((x) => x.kind === 'on' && x.ev === 'out');
+          out.push(`${t}.addEventListener('dragleave', function(){ ${genCallStmt(outE.call, g)} });`);
+        }
+      } else if (a.ev === 'key') {
+        const keyAttr = node.attrs.find((x) => x.name === 'key');
+        const want = keyAttr && keyAttr.kind === 'static' ? String(keyAttr.value) : '';
+        out.push(`ON(${t}, 'key', function(ev){ const want = ${q(want)}; if (!want) return; if (ev.key === want || (want.length === 1 && String(ev.key || '').toLowerCase() === want.toLowerCase())) { ${genCallStmt(a.call, g)} } });`);
+      } else {
+        out.push(`ON(${t}, ${q(a.ev)}, function(){ ${genCallStmt(a.call, g)} });`);
+      }
     }
   }
 
@@ -398,6 +428,12 @@ function __flush() {
     for (var w of batch) if (w.on) w.run();
   }
 }
+var __nodes = 0;
+function __idx(o, i) {
+  if (o == null) throw new Error('KVM: 下标读取失败：值是 null/undefined');
+  if (typeof i === 'string' && (i === '__proto__' || i === 'constructor' || i === 'prototype')) throw new Error('KVM: 禁止访问原型链属性');
+  return o[i];
+}
 function mk(fn) {
   var w = { fn: fn, dep: new Set(), on: true, dispose: null };
   w.run = function () {
@@ -414,6 +450,7 @@ function KILL(ws) {
 }
 function C(t) { return document.createComment(t); }
 function E(tag, cls, attrs, kids) {
+  if (++__nodes > 20000) throw new Error('KVM: 元素超过 20000 个上限');
   var e = document.createElement(tag);
   if (cls) e.className = cls;
   if (attrs) for (var k in attrs) e.setAttribute(k, attrs[k]);
@@ -483,8 +520,11 @@ function ON(el, ev, fn) {
     el.addEventListener('pointercancel', c);
     el.addEventListener('pointerleave', c);
   }
+  else if (ev === 'right') el.addEventListener('contextmenu', function (e) { e.preventDefault(); fn(); });
+  else if (ev === 'resize') window.addEventListener('resize', fn);
+  else if (ev === 'key') el.addEventListener('keydown', fn);
   else {
-    var m = { tap: 'click', type: 'input', dbl: 'dblclick', over: 'pointerover', out: 'pointerout' };
+    var m = { tap: 'click', type: 'input', dbl: 'dblclick', over: 'pointerover', out: 'pointerout', move: 'pointermove', drag: 'dragstart', scroll: 'scroll' };
     el.addEventListener(m[ev] || ev, fn);
   }
 }
@@ -564,6 +604,62 @@ function floor(x) { return Math.floor(x); }
 function ceil(x) { return Math.ceil(x); }
 function round(x) { return Math.round(x); }
 function range(a, b) { var r = []; for (var i = a; i < b; i++) r.push(i); return r; }
+var __ptr = { x: 0, y: 0 };
+var __drag = { payload: '' };
+function dropped() { return __drag.payload; }
+document.addEventListener('pointerdown', function (ev) { if (ev && typeof ev.clientX === 'number') { __ptr.x = ev.clientX; __ptr.y = ev.clientY; } });
+document.addEventListener('pointermove', function (ev) { if (ev && typeof ev.clientX === 'number') { __ptr.x = ev.clientX; __ptr.y = ev.clientY; } });
+document.addEventListener('pointerup', function (ev) { if (ev && typeof ev.clientX === 'number') { __ptr.x = ev.clientX; __ptr.y = ev.clientY; } });
+function mouseX() { return __ptr.x; }
+function mouseY() { return __ptr.y; }
+/* ---- 画板（原生 canvas 的虚拟机通道） ---- */
+var __pens = {};
+function __board(id) {
+  var el = document.getElementById(String(id));
+  if (!el || typeof el.getContext !== 'function') throw new Error('KVM: 找不到画板（id=' + id + '）');
+  var ctx = el.getContext('2d');
+  if (!ctx) throw new Error('KVM: 画板 id=' + id + ' 不支持 2d 绘图');
+  return { el: el, ctx: ctx };
+}
+function __pen(id) { return __pens[String(id)] || { color: '#16213e', width: 2 }; }
+function __n(v) { return Number(v) || 0; }
+function boardClr(id) { var b = __board(id); b.ctx.clearRect(0, 0, b.el.width || 300, b.el.height || 150); return true; }
+function boardPen(id, color, width) { __pens[String(id)] = { color: String(color == null ? '#16213e' : color), width: Math.max(0.1, __n(width) || 2) }; return true; }
+function boardLine(id, x1, y1, x2, y2) {
+  var b = __board(id), p = __pen(id);
+  b.ctx.strokeStyle = p.color; b.ctx.lineWidth = p.width;
+  b.ctx.beginPath(); b.ctx.moveTo(__n(x1), __n(y1)); b.ctx.lineTo(__n(x2), __n(y2)); b.ctx.stroke();
+  return true;
+}
+function boardBox(id, x, y, w, h) { var b = __board(id), p = __pen(id); b.ctx.strokeStyle = p.color; b.ctx.lineWidth = p.width; b.ctx.strokeRect(__n(x), __n(y), __n(w), __n(h)); return true; }
+function boardFill(id, x, y, w, h) { var b = __board(id), p = __pen(id); b.ctx.fillStyle = p.color; b.ctx.fillRect(__n(x), __n(y), __n(w), __n(h)); return true; }
+function boardDot(id, x, y, r) { var b = __board(id), p = __pen(id); b.ctx.fillStyle = p.color; b.ctx.beginPath(); b.ctx.arc(__n(x), __n(y), Math.abs(__n(r)), 0, Math.PI * 2); b.ctx.fill(); return true; }
+function boardTxt(id, x, y, text) { var b = __board(id), p = __pen(id); b.ctx.fillStyle = p.color; b.ctx.font = (p.width * 6) + 'px sans-serif'; b.ctx.fillText(String(text == null ? '' : text), __n(x), __n(y)); return true; }
+function boardX(id) { var el = document.getElementById(String(id)); if (!el) throw new Error('KVM: 找不到画板（id=' + id + '）'); var r = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0 }; return __ptr.x - r.left; }
+function boardY(id) { var el = document.getElementById(String(id)); if (!el) throw new Error('KVM: 找不到画板（id=' + id + '）'); var r = el.getBoundingClientRect ? el.getBoundingClientRect() : { top: 0 }; return __ptr.y - r.top; }
+function hotkey(spec, fn) {
+  var asFn = typeof fn === 'function';
+  var name = asFn ? null : (typeof fn === 'string' ? fn : (fn && fn.__fn) || null);
+  if (!asFn && (!name || !F[name])) throw new Error('KVM: hotkey 第二个参数写 fn 名');
+  var parts = String(spec == null ? '' : spec).toLowerCase().split('+');
+  var key = (parts[parts.length - 1] || '').trim();
+  var need = { ctrl: false, alt: false, shift: false, meta: false };
+  for (var i = 0; i < parts.length - 1; i++) {
+    var pp = parts[i].trim();
+    if (pp === 'ctrl' || pp === 'control') need.ctrl = true;
+    else if (pp === 'alt') need.alt = true;
+    else if (pp === 'shift') need.shift = true;
+    else if (pp === 'meta' || pp === 'cmd' || pp === 'win') need.meta = true;
+  }
+  if (!key) throw new Error('KVM: hotkey 写法：hotkey("ctrl+s", 处理函数)');
+  window.addEventListener('keydown', function (ev) {
+    if (String(ev.key || '').toLowerCase() !== key) return;
+    if (!!ev.ctrlKey !== need.ctrl || !!ev.altKey !== need.alt || !!ev.shiftKey !== need.shift || !!ev.metaKey !== need.meta) return;
+    ev.preventDefault();
+    if (asFn) fn(); else F[name]();
+  });
+  return true;
+}
 function title(s) { document.title = S(s); }
 function toast(s) { console.log('[toast] ' + S(s)); }
 function goto(p) { location.hash = '#/' + p; }
@@ -676,6 +772,9 @@ export function translate(source, opts = {}) {
 /** 把三元组组装成单文件原生 HTML（kvmc 的产物形态）。 */
 export function assemble(triple, opts = {}) {
   const title = escHtml(opts.title || triple.title || 'KVM_LC');
+  /* 转义：页面字符串里若含 </style> / </script> / <!-- ，不得破坏产物文档结构 */
+  const css = String(triple.css || '').replace(/<\/(style)/gi, '<\\/$1').replace(/<!--/g, '<\\!--');
+  const js = String(triple.js || '').replace(/<\/(script)/gi, '<\\/$1').replace(/<!--/g, '<\\!--');
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -683,13 +782,13 @@ export function assemble(triple, opts = {}) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title>
 <style>
-${triple.css}
+${css}
 </style>
 </head>
 <body>
 <div id="kvm-root"></div>
 <script>
-${triple.js}
+${js}
 </script>
 </body>
 </html>

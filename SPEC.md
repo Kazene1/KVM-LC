@@ -1,4 +1,4 @@
-# KVM_LC 语言规范 v0.4
+# KVM_LC 语言规范 v0.5
 
 本文件描述 KVM_LC 内核（`kvm.js` 门面 + `kvm/` 分层模块）当前实现的可执行语义。
 关键字区分大小写；标识符为 Unicode 字母开头（**支持中文**：`状态`、`分享好` 都可作名字）；
@@ -123,8 +123,15 @@ section= ("@skin" | "@body" | "@mind"), 行*, "@done" ;
 | `sel` | user-select | — | `cols` | grid-template-columns | 数字→`repeat(N, minmax(0,1fr))` |
 | `bgimg` | background-image | 只许 http/https/data:image（消毒后 `url("…")`） | | | |
 
-**状态修饰词**：`hover` / `focus` / `active` 写在选择器**最前**（自有写法），
-编译为 `:hover` / `:focus` / `:active` 后缀——例如 `hover box flow=col`。
+| `anim` | animation-name | 预设：`fadein slidein slideup pulse bounce spin shake pop zoom`（→ `kvm-名`，keyframes 内核自带） |
+| `dur` / `delay` | animation-duration / -delay | 纯数字=毫秒，或带 `ms`/`s` |
+| `ease` | animation-timing-function | — |
+
+**修饰词写在选择器最前**（自有写法，可叠加）：
+
+- `hover` / `focus` / `active` → `:hover` / `:focus` / `:active` 后缀，如 `hover box flow=col`；
+- `wide` → `@media (min-width: 768px)`，`narrow` → `@media (max-width: 767px)`，
+  如 `wide col flow=row`、`hover wide box bg=red`。
 
 内核默认样式（`.kvm-row` 弹性横排等）先于页面 @skin 注入，页面可覆盖。
 
@@ -159,7 +166,8 @@ for      = "for", 名字, [ "," 名字 ], "in", 表达式, 子行* ;
 | `btn` | `button[type=button]` | 按钮 | `item` | `li` | 列表项 |
 | `grid` | `div.kvm-grid` | 网格容器（配 `cols=N`） | `table` | `table` | 表格 |
 | `trow` | `tr` | 表格行 | `tcell` | `td` | 单元格（`head=1`→`th`） |
-| `vid` | `video` | 视频（`src` `auto` `mute`） | | | |
+| `vid` | `video` | 视频（`src` `auto` `mute`） | `aud` | `audio` | 音频（`auto` `mute` `loop`） |
+| `board` | `canvas` | 画板（`w`/`h` 像素尺寸；配 `board*` 内建） | | | |
 
 ### 4.2 属性
 
@@ -182,12 +190,22 @@ for      = "for", 名字, [ "," 名字 ], "in", 表达式, 子行* ;
 | `new=1` | 链接新窗口打开：自动 `target=_blank` + `rel=noopener`（页面拿不到原窗句柄） |
 | `auto=1 mute=1` | vid：→ `autoplay` / `muted` |
 | `head=1` | tcell 表头：编译为 `th`（仅静态值） |
+| `drag=表达式` | 拖动载荷（dragstart 时求值；元素自动 `draggable`） |
+| `w=N h=N` | 元素像素尺寸属性（board/vid 常用 → `width`/`height`） |
+| `loop=1` | aud/vid 循环播放 |
+| `key="…"` | 配 `on:key` 的按键过滤（静态值，如 `key="Escape"`、`key="s"`） |
 
 布尔属性（`off`/`lock` 等）真值写入空串、假值移除；别名在编译期与运行期同表生效。
 
 事件词表：`tap`(click) `type`(input) `change` `enter`(keydown 过滤 Enter)
 `focus` `blur` `dbl`(dblclick) `over`(pointerover) `out`(pointerout)
-`long`（长按：按下不放满 500ms 不触发，渲染器合成）。
+`long`（长按 500ms 合成） `move`(pointermove，画板连续绘制) `scroll`(元素滚动)
+`right`(contextmenu，自动接管右键菜单) `resize`(窗口尺寸，挂 window 随页面回收)
+`key`(keydown + `key=` 过滤) `drag`(dragstart，配 `drag=` 载荷)
+`drop`(放置：自动允许 drop、记录载荷，`dropped()` 取)。
+
+拖放配套：`on:drop` 的元素会把 `dragover` 自动 `preventDefault`；同元素若有
+`on:over`/`on:out`，会在拖拽悬停/离开时触发（拖拽期的悬停反馈）。
 
 ## 5. @mind —— 逻辑段
 
@@ -258,6 +276,19 @@ encode(v) / decode(s)              // JSON 互转（存取复杂值）
 day()  clock()  weekday()          // 当前日期 / 时间 / 星期数(0-6)，零参数
 // v0.4 隔离审计
 stats() → { states, effectsAlive, …, caps: { 每个能力函数的调用次数 } }
+
+// v0.5 交互（虚拟机登记，页面 dispose 全回收）
+hotkey("ctrl+s", fn)   // 应用级快捷键（ctrl/alt/shift/meta + 主键）
+mouseX()  mouseY()      // 最近一次指针坐标（window 相对）
+dropped()               // 最近一次 on:drop 收到的载荷（字符串）
+
+// v0.5 画板（board 标签的绘图通道；页面拿不到裸 2d ctx）
+boardClr(id)            // 清空
+boardPen(id, color, w)  // 设笔（默认 #16213e / 2px）
+boardLine(id, x1,y1,x2,y2)   boardBox(id, x,y,w,h)
+boardFill(id, x,y,w,h)       boardDot(id, x,y,r)
+boardTxt(id, x,y, text)      // 字号 = 笔宽×6
+boardX(id)  boardY(id)       // 指针相对画板左上角坐标（绘制交互用）
 ```
 
 `push/remove` **返回新数组不改原数组**（配合 copy-on-write 反应式模型）。
@@ -288,6 +319,9 @@ stats() → { states, effectsAlive, …, caps: { 每个能力函数的调用次�
 | 字符串长度（`+` 拼接 / concat / encode） | 1 000 000 字符 | `KvmError 字符串超过上限`（防 `s = s + s` 撑爆内存） |
 | 数组长度（push / concat） | 100 000 项 | `KvmError 数组超过上限` |
 | 页面定时器（after/every 同时在册） | 1 000 个 | `KvmError 定时器超过上限`（after 触发后自动销账） |
+| DOM 元素总量 | 20 000 个 | `KvmError 页面元素超过上限`（运行期与导出通道都计数） |
+| 并发网络请求 | 32 路 + 15 秒超时 | 超限/超时走受控回调，悬挂请求被 AbortController 中止 |
+| 原型链键 | `__proto__` `constructor` `prototype` | 读/写/字面量/赋值路径四路拦截（编译期 + 运行期 + 导出通道） |
 
 ### 7.2 故障内核（写得烂也兜底）
 
@@ -311,6 +345,9 @@ stats() → { states, effectsAlive, …, caps: { 每个能力函数的调用次�
 `src` = http/https + `data:image/*`。判定前先剥掉空白与控制字符——浏览器解析 URL
 会忽略 `\t\r\n`，直接判原文会被 `java\nscript:` 绕过，本层已覆盖该绕过面。
 静态字面量在编译期拒绝；`{{ }}` 动态地址在渲染期消毒（危险协议置空）。
+
+**产物转义**：单文件产物组装时，CSS 中的 `</style`、JS 中的 `</script` 与
+`<!--` 一律转义 —— 页面字符串再怎么写也破不了产物文档结构。
 
 `handle.stats()` 返回 `{ states, effectsAlive, effectsTotal, scopes, timers,
 flushes, elementsCreated, domNodes, faults, budgetLeft }`；

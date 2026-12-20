@@ -544,10 +544,128 @@ idxOf first last rev sum` —— 语义与直觉一致，完整表见 SPEC §5.3
 
 ---
 
+## 第 14 课：原生能做的都能做 —— 画板、拖放、快捷键、动画与响应式
+
+原生 HTML/CSS/JS 能干的活，KVM_LC 全都能干 —— 只是全部**经由虚拟机翻译**，
+页面里依旧零原生语法、零裸 API。
+
+### 14.1 画板 board：像 canvas 一样画画
+
+```text
+@body
+  board id="pad" w="480" h="320" on:move=paint
+  btn on:tap=wipe "清空"
+@done
+@mind
+  fn paint {
+    boardPen("pad", "#4ade80", 2)
+    boardDot("pad", boardX("pad"), boardY("pad"), 2)
+  }
+  fn wipe { boardClr("pad") }
+@done
+```
+
+- 画笔与图形：`boardPen` 设色设宽 · `boardLine` 线 · `boardBox` 描边矩形 ·
+  `boardFill` 填充矩形 · `boardDot` 圆点 · `boardTxt` 文字 · `boardClr` 清空；
+- `boardX("pad") / boardY("pad")` = 指针相对画板左上角的坐标 —— 画到哪跟到哪；
+- 页面**永远拿不到裸 2d ctx**，所有绘制都是受控内建（找不到画板 = 受控报错）。
+
+### 14.2 拖放：drag 载荷 + dropped() 接收
+
+```text
+@body
+  box drag="苹果" on:drag=lift "苹果（拖我）"
+  box on:over=glow on:out=dim on:drop=take "篮子（放这里）"
+@done
+@mind
+  state msg = ""
+  fn lift { msg = "拿起来了" }
+  fn glow { }
+  fn dim { }
+  fn take { msg = "篮子里收到：" + dropped() }
+@done
+```
+
+- `drag=表达式` 在 **dragstart 时求值**成载荷（可以写 `drag="{{item}}"` 动态载荷）；
+- 带 `on:drop` 的元素**自动允许放置**；同元素的 `on:over`/`on:out` 会在拖拽
+  悬停/离开时触发，用来做高亮反馈；
+- `dropped()` 返回最近一次放下的载荷字符串。
+
+### 14.3 快捷键：hotkey 与 on:key
+
+```text
+@mind
+  fn save { toast("已保存") }
+  fn close { toast("已关闭") }
+  hotkey("ctrl+s", save)     // 应用级：写在 @mind 顶层，页面离场自动回收
+@done
+@body
+  box on:key=close key="Escape" "按 Esc 关闭"
+@done
+```
+
+- `hotkey("ctrl+s", fn)` 支持 `ctrl / alt / shift / meta`（cmd/win）组合，
+  命中时自动 `preventDefault`（不会弹浏览器的保存框）；
+- 元素级 `on:key=fn key="按键名"` 只在该元素聚焦/事件范围内过滤单键。
+
+### 14.4 滚动 / 右键 / 窗口 / 指针
+
+```text
+@body
+  list on:scroll=loadMore
+  box on:right=menu "右键有自定义菜单"
+  box on:resize=relayout "窗口尺寸变化时重排"
+@done
+@mind
+  fn loadMore { toast("到底了，加载下一页…") }
+  fn menu { toast("自定义菜单：虚拟机已接管右键") }
+  fn relayout { toast("窗口变成了 " + str(mouseX()) + "," + str(mouseY())) }
+@done
+```
+
+- `on:scroll` 滚动加载；`on:right` **自动接管**原生右键菜单（自己画菜单）；
+- `on:resize` 挂在窗口上，随页面 dispose 回收（不会泄漏旧监听）；
+- `mouseX()/mouseY()` 随时可读最近指针坐标。
+
+### 14.5 动画与响应式
+
+```text
+@skin
+  box anim=pulse dur=1.5s
+  title anim=slidein dur=0.4s
+  wide row flow=row
+  narrow row flow=col
+  hover wide btn bg=#16a34a
+@done
+```
+
+- 预设 9 种：`fadein slidein slideup pulse bounce spin shake pop zoom`，
+  keyframes **内核自带**（`dur` 纯数字=毫秒，或写 `2s`；配 `ease` 调节奏）；
+- `wide`（≥768px）/ `narrow`（<768px）把整条规则包进媒体查询 —— 一行做出
+  手机/桌面两套排版，还能与 `hover/focus/active` 叠加。
+
+### 14.6 兜底再加固（写烂了也冲不破）
+
+| 防线 | 行为 |
+| --- | --- |
+| 原型链保护 | `__proto__ / constructor / prototype` 读、写、字面量、赋值路径全拦截 —— 页面摸不到原型链，`{}.constructor` 这类逃逸写法编译期就报错 |
+| 元素上限 | 20 000 个 DOM 元素，超限受控报错（浏览器不卡死） |
+| 产物转义 | 页面字符串里的 `</style>` `</script>` 自动转义，破不了单文件产物 |
+| 网络护栏 | HTTP 15 秒超时 + 32 路并发上限，悬挂请求被中止、失败走受控回调 |
+| 监听回收 | hotkey / 窗口 resize / 指针跟踪 / 画笔缓存全部登记，dispose 一律清干净 |
+
+**练习**：做一个「白板」—— `board` 上 `on:move` 画线（`boardPen` 换色按钮
+切换颜色），`drag` 一个色块丢进画板区域 `on:drop` 换笔色（`dropped()` 读色号），
+`hotkey("ctrl+z", …)` 暂不支持撤销就换成 `hotkey("ctrl+s", …)` 存档，
+页脚显示 `mouseX(), mouseY()` 实时坐标与 `stats().caps` 调用账本。
+
+---
+
 ## 附录 A：词表速查
 
-**自有标签**（19）：`stage` `box` `row` `col` `txt` `title` `btn` `field`
+**自有标签**（22）：`stage` `box` `row` `col` `txt` `title` `btn` `field`
 `area` `check` `list` `item` `img` `link` `grid` `table` `trow` `tcell` `vid`
+＋ `aud` `board`
 （→ 原生 `div/span/h1..h6/button/input/textarea/ul/li/img/a/table/tr/video`，
 全部带 `.kvm-*` 类；`tcell head=1` → `th`）
 
@@ -556,16 +674,21 @@ idxOf first last rev sum` —— 语义与直觉一致，完整表见 SPEC §5.3
 `flow` `wrap` `opacity` `z` `cursor` `line` `over` `font` `deco` `rotate`
 ＋ v0.4：`pos` `top` `left` `right` `bottom` `blur` `trans` `aspect` `fit`
 `sel` `cols` `bgimg`
+＋ v0.5：`anim` `dur` `delay` `ease`
 （状态修饰词写在选择器最前：`hover` `focus` `active`，如 `hover box flow=col`）
 
 **属性**：`id` `cls` `src` `href` `alt` `hint` `type` `lvl` `bind` `show`
 ＋ `tip` `lines` `off` `lock` `min` `max` `step` `new` `head` `auto` `mute`
+＋ v0.5：`drag` `w` `h` `loop` `key`
 
 **事件**：`on:tap` `on:type` `on:change` `on:enter` `on:focus` `on:blur`
 ＋ `on:dbl` `on:long`（500ms 长按） `on:over` `on:out`
+＋ v0.5：`on:move` `on:scroll` `on:right` `on:resize` `on:key` `on:drag` `on:drop`
 
 **语句关键字**：`state` `let` `fn` `if` `else` `for` `in` `while` `break`
 `continue` `return` `after` `every`
+
+**修饰词**（@skin 选择器最前，可叠加）：`hover` `focus` `active` `wide` `narrow`
 
 **能力函数**（先 `@need` 声明，见第 12 课）：`save` `load` `drop` `storeKeys`
 `httpGet` `httpPost` `clipWrite` `clipRead` `notify` `shake` `geo` `fullOn` `fullOff`
@@ -582,6 +705,9 @@ idxOf first last rev sum` —— 语义与直觉一致，完整表见 SPEC §5.3
 ＋ 数组算法：`sum` `map` `filter` `sortBy`
 ＋ 数学类型：`clamp` `sqrt` `pow` `rand` `fixed` `type` `encode` `decode`
 ＋ 时间审计：`day` `clock` `weekday` `stats`
+＋ v0.5 交互：`hotkey` `mouseX` `mouseY` `dropped`
+＋ v0.5 画板：`boardClr` `boardPen` `boardLine` `boardBox` `boardFill`
+`boardDot` `boardTxt` `boardX` `boardY`
 
 **段落标记**：`@page` `@skin` `@body` `@mind` `@use` `@need` `@done`（`//` 注释）
 

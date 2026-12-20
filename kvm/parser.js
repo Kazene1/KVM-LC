@@ -2,7 +2,7 @@
  * KVM_LC · 编译前端：分段 / @use 解析 / @skin / @body / 整体编译 / 静态检查
  * 从内核单文件按层拆出；公共 API 统一经 kvm.js 门面导出。
  * ================================================================== */
-import { fail, KvmError, TAGS, SKIN_PROPS, EVENTS, NATIVE_TAG_HINT, KERNEL_CSS, safeUrl } from './core.js';
+import { fail, KvmError, TAGS, SKIN_PROPS, EVENTS, NATIVE_TAG_HINT, KERNEL_CSS, safeUrl, BLOCKED_KEYS } from './core.js';
 import { tokenizeMind, MindParser, parseExprSource, lvalueRoot, lvaluePath } from './mind.js';
 import { CAP_GATE, NEED_NAMES } from './caps.js';
 
@@ -168,11 +168,15 @@ export function parseSkin(lines, sourceName = '') {
     for (const p of props) {
       if (p.kind !== 'prop') fail(`属性的值不能带空格（用引号包起来）：${JSON.stringify(p.raw)}`, ln, 1, sourceName);
     }
-    /* 状态修饰词：hover / focus / active 写在选择器最前（自有写法，无原生冒号语法） */
+    /* 修饰词写在选择器最前（自有写法）：hover/focus/active → 伪类；
+       wide/narrow → 媒体查询（宽屏 ≥768px / 窄屏 <768px）。可叠加。 */
     let suffix = '';
-    if (selToks.length > 1 && ['hover', 'focus', 'active'].includes(selToks[0].raw)) {
+    let media = '';
+    while (selToks.length > 1 && ['hover', 'focus', 'active', 'wide', 'narrow'].includes(selToks[0].raw)) {
       const mod = selToks[0].raw;
-      suffix = mod === 'hover' ? ':hover' : mod === 'focus' ? ':focus' : ':active';
+      if (mod === 'wide') media = '(min-width: 768px)';
+      else if (mod === 'narrow') media = '(max-width: 767px)';
+      else suffix += mod === 'hover' ? ':hover' : mod === 'focus' ? ':focus' : ':active';
       selToks = selToks.slice(1);
     }
     const selCss = selToks.map((t) => compileSelector(t.raw, ln, sourceName)).join(' ') + suffix;
@@ -180,7 +184,7 @@ export function parseSkin(lines, sourceName = '') {
     for (const { name, value } of props) {
       decls.push({ name, value, css: compileSkinProp(name, value, ln, sourceName) });
     }
-    rules.push({ selector: selToks.map((t) => t.raw).join(' '), selCss, decls, line: ln });
+    rules.push({ selector: selToks.map((t) => t.raw).join(' '), selCss, decls, media, line: ln });
   }
   return rules;
 }
@@ -308,6 +312,14 @@ function compileSkinProp(name, value, ln, sourceName) {
     const u = safeUrl(value, 'src');
     if (!u) fail(`bgimg 只允许 http/https/data:image 地址，实际是 ${JSON.stringify(value.slice(0, 40))}`, ln, 1, sourceName);
     cssValue = `url("${u.replace(/"/g, '')}")`;
+  } else if (meta.special === 'anim') {
+    const presets = ['fadein', 'slidein', 'slideup', 'pulse', 'bounce', 'spin', 'shake', 'pop', 'zoom'];
+    if (presets.includes(value)) cssValue = `kvm-${value}`;
+    else fail(`anim 只接受预设：${presets.join(' / ')}，实际是 ${JSON.stringify(value)}`, ln, 1, sourceName);
+  } else if (meta.special === 'dur') {
+    if (/^\d+(\.\d+)?$/.test(value)) cssValue = `${value}ms`;
+    else if (/^\d+(\.\d+)?(ms|s)$/.test(value)) cssValue = value;
+    else fail(`时间值接受纯数字（毫秒）或带 ms/s 单位，实际是 ${JSON.stringify(value)}`, ln, 1, sourceName);
   } else if (meta.unit === 'px') {
     if (/^-?\d+(\.\d+)?$/.test(value)) cssValue = `${value}px`;
     /* 带单位的原样通过：width=50%、size=1.5rem 都合法 */
@@ -372,6 +384,13 @@ function validateBodyTree(node, sourceName) {
     const meta = TAGS[node.tag];
     if (meta.void && node.children.length) fail(`${node.tag} 是空元素，不能有子节点`, node.line, 1, sourceName);
     if (node.text.length && node.children.length) fail('一个元素要么写文本，要么写子节点，不能同时写', node.line, 1, sourceName);
+    /* on:key 必须配静态 key="按键名" */
+    const keyEv = node.attrs.find((a) => a.kind === 'on' && a.ev === 'key');
+    if (keyEv) {
+      const keyAttr = node.attrs.find((a) => a.name === 'key');
+      if (!keyAttr) fail('on:key 需要配 key="按键名"（如 key="Escape"、key="s"）', node.line, 1, sourceName);
+      if (keyAttr.kind !== 'static') fail('key= 只接受静态值（不能用 {{ }}）', node.line, 1, sourceName);
+    }
     for (const c of node.children) validateBodyTree(c, sourceName);
     return;
   }
@@ -473,7 +492,8 @@ function parseBodyAttr(t, tag, ln, sourceName) {
   }
   /* 结构属性：id cls src href alt hint lvl type —— 值可含 {{ }} 插值 */
   const STRUCT = new Set(['id', 'cls', 'src', 'href', 'alt', 'hint', 'lvl', 'type',
-    'head', 'tip', 'off', 'lock', 'min', 'max', 'step', 'lines', 'new', 'auto', 'mute']);
+    'head', 'tip', 'off', 'lock', 'min', 'max', 'step', 'lines', 'new', 'auto', 'mute',
+    'key', 'w', 'h', 'loop', 'drag']);
   if (!STRUCT.has(name)) {
     fail(`未知属性 ${JSON.stringify(name)}（可用：${[...STRUCT].join(' ')} bind show ${Object.keys(EVENTS).map((e) => 'on:' + e).join(' ')}）`, ln, 1, sourceName);
   }
@@ -655,7 +675,8 @@ export function compileSkinRules(rules, sourceName = '') {
   void sourceName;
   const out = [KERNEL_CSS];
   for (const r of rules) {
-    out.push(`${r.selCss}{${r.decls.map((d) => d.css).join(';')}}`);
+    const body = `${r.selCss}{${r.decls.map((d) => d.css).join(';')}}`;
+    out.push(r.media ? `@media ${r.media}{${body}}` : body);
   }
   return out.join('\n');
 }
@@ -699,6 +720,10 @@ const BUILTINS = new Set([
   'slice', 'concat', 'idxOf', 'first', 'last', 'rev', 'sortBy', 'sum',
   'map', 'filter', 'clamp', 'type', 'encode', 'decode', 'fixed',
   'stats', /* 隔离审计：页面可自查本页的虚拟机记账 */
+  'hotkey', 'mouseX', 'mouseY', /* 快捷键与指针坐标（虚拟机登记/跟踪） */
+  'dropped', /* 拖放置换：最近一次 on:drop 收到的载荷 */
+  'boardClr', 'boardPen', 'boardLine', 'boardBox', 'boardFill', 'boardDot',
+  'boardTxt', 'boardX', 'boardY', /* 画板绘图（原生 canvas 的虚拟机通道） */
   'sqrt', 'pow', 'rand', 'day', 'clock', 'weekday',
   /* 能力层函数（必须 @need 声明，见 CAP_GATE） */
   'save', 'load', 'drop', 'storeKeys',
@@ -741,19 +766,35 @@ function checkExpr(ast, scope, prog, errs, sourceName, line) {
         if (!inFn) errs.push({ line: e.line || line, col: 1, msg: `未定义的函数 ${e.name}()`, sourceName });
         else if (sc.has(e.name)) errs.push({ line: e.line || line, col: 1, msg: `${e.name} 是变量，不能当函数调用`, sourceName });
         for (const a of e.args) {
-          /* 能力回调参数、高阶内建（map/filter/sortBy）允许直接写函数名 */
+          /* 能力回调参数、高阶内建（map/filter/sortBy）、hotkey 允许直接写函数名 */
           if (a.k === 'ident' && prog.fnSet.has(a.name)
-              && ((capNeed && !isUserFn) || HIGHER_ORDER.has(e.name))) continue;
+              && ((capNeed && !isUserFn) || HIGHER_ORDER.has(e.name) || e.name === 'hotkey')) continue;
           walk(a, sc);
         }
         return;
       }
       case 'bin': walk(e.l, sc); walk(e.r, sc); return;
       case 'un': walk(e.x, sc); return;
-      case 'mem': walk(e.obj, sc); return;
-      case 'idx': walk(e.obj, sc); walk(e.idx, sc); return;
+      case 'mem':
+        if (BLOCKED_KEYS.has(e.key)) {
+          errs.push({ line: e.line || line, col: 1, msg: `禁止访问原型链属性 ${JSON.stringify(e.key)}`, sourceName });
+          return;
+        }
+        walk(e.obj, sc); return;
+      case 'idx':
+        if (e.idx.k === 'str' && BLOCKED_KEYS.has(e.idx.v)) {
+          errs.push({ line: e.line || line, col: 1, msg: `禁止访问原型链属性 ${JSON.stringify(e.idx.v)}`, sourceName });
+        }
+        walk(e.obj, sc); walk(e.idx, sc); return;
       case 'arr': for (const x of e.items) walk(x, sc); return;
-      case 'obj': for (const [, v] of e.pairs) walk(v, sc); return;
+      case 'obj':
+        for (const [k, v] of e.pairs) {
+          if (BLOCKED_KEYS.has(k)) {
+            errs.push({ line: e.line || line, col: 1, msg: `对象字面量禁止写 ${JSON.stringify(k)}（原型链保护）`, sourceName });
+          }
+          walk(v, sc);
+        }
+        return;
       default: return;
     }
   };
@@ -825,7 +866,12 @@ function checkStmts(stmts, scope, prog, errs, sourceName, inFn, inLoop = false) 
         checkExpr(s.value, scope, prog, errs, sourceName, s.line);
         /* 目标路径上的下标表达式也要查 */
         const path = lvaluePath(s.target);
-        for (const p of path) if (p && typeof p === 'object') checkExpr(p, scope, prog, errs, sourceName, s.line);
+        for (const p of path) {
+          if (typeof p === 'string' && BLOCKED_KEYS.has(p)) {
+            errs.push({ line: s.line, col: 1, msg: `禁止写原型链属性 ${JSON.stringify(p)}`, sourceName });
+          }
+          if (p && typeof p === 'object') checkExpr(p, scope, prog, errs, sourceName, s.line);
+        }
         break;
       }
       case 'expr':

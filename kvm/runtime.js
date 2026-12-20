@@ -5,7 +5,7 @@
 import {
   fail, KvmError, strOf, faults,
   EFFECT_FAULT_LIMIT, HANDLER_FAULT_LIMIT, STORM_ROUNDS,
-  MAX_STR, MAX_ARR, MAX_TIMERS,
+  MAX_STR, MAX_ARR, MAX_TIMERS, BLOCKED_KEYS,
 } from './core.js';
 import { lvalueRoot, lvaluePath } from './mind.js';
 import { createCapEnv } from './caps.js';
@@ -30,6 +30,9 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
   /* 故障内核账本 */
   const counters = { flushes: 0, elements: 0, scopes: 0, timers: 0, caps: 0 };
   const capAudit = {}; // 按能力函数逐项记账：stats().caps.save 等
+  const disposers = new Set();   // 页面级清理（window 监听、hotkey 等）
+  const pointer = { x: 0, y: 0 }; // 最近一次指针坐标（mouseX/mouseY 数据源）
+  const dragState = { payload: '' }; // 最近一次拖放载荷（dropped() 数据源）
   const allEffects = new Set();
   let aliveEffects = 0;
   let warned80 = false;
@@ -153,7 +156,7 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
   }
 
   function newScope(parent) {
-    const sc = { effects: [], parent: parent || null, alive: true };
+    const sc = { effects: [], cleanups: [], parent: parent || null, alive: true };
     counters.scopes++;
     sc.kill = () => {
       if (!sc.alive) return;
@@ -161,6 +164,8 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
       counters.scopes--;
       for (const e of sc.effects) e.kill();
       sc.effects.length = 0;
+      for (const fn of sc.cleanups) { try { fn(); } catch { /* 单个清理失败不扩散 */ } }
+      sc.cleanups.length = 0;
       if (sc.children) for (const c of sc.children) c.kill();
       if (sc.parent && sc.parent.children) {
         const i = sc.parent.children.indexOf(sc);
@@ -316,6 +321,36 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
     rand: () => Math.random(),
     /* —— 时间 —— */
     stats: () => stats(),
+    mouseX: () => pointer.x,
+    mouseY: () => pointer.y,
+    dropped: () => dragState.payload,
+    hotkey: (spec, fn) => {
+      /* 应用级快捷键：hotkey("ctrl+s", 处理函数) —— 虚拟机登记，dispose 全部回收 */
+      const name = fnNameOf(fn);
+      const parts = String(spec ?? '').toLowerCase().split('+').map((s) => s.trim()).filter(Boolean);
+      const key = parts[parts.length - 1] || '';
+      const need = {
+        ctrl: parts.includes('ctrl') || parts.includes('control'),
+        alt: parts.includes('alt'),
+        shift: parts.includes('shift'),
+        meta: parts.includes('meta') || parts.includes('cmd') || parts.includes('win'),
+      };
+      if (!key) fail('hotkey 写法：hotkey("ctrl+s", 处理函数)', 0, 0, prog.sourceName);
+      const view = typeof window !== 'undefined' ? window : null;
+      if (!view) return false;
+      const h = (ev) => {
+        if (!alive) { cleanup(); return; }
+        if (String(ev.key ?? '').toLowerCase() !== key) return;
+        if (!!ev.ctrlKey !== need.ctrl || !!ev.altKey !== need.alt
+            || !!ev.shiftKey !== need.shift || !!ev.metaKey !== need.meta) return;
+        ev.preventDefault();
+        invokeNamed(name, [], 0);
+      };
+      const cleanup = () => view.removeEventListener('keydown', h);
+      view.addEventListener('keydown', h);
+      disposers.add(cleanup);
+      return true;
+    },
     day: () => {
       const d = new Date();
       const p = (x) => String(x).padStart(2, '0');
@@ -350,6 +385,10 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
     },
     warn: (msg) => faults.report(strOf(msg)),
   });
+  /* 画板内建占位：runtime 与 DOM 无关；渲染器启动后由 provideBuiltins 覆盖 */
+  for (const bn of ['boardClr', 'boardPen', 'boardLine', 'boardBox', 'boardFill', 'boardDot', 'boardTxt', 'boardX', 'boardY']) {
+    builtins[bn] = () => fail('画板需要先渲染页面（DOM 环境）', 0, 0, prog.sourceName);
+  }
   Object.assign(builtins, capEnv.fns);
   /* 能力调用审计：每次经虚拟机的浏览器功能调用都计数（stats().caps） */
   for (const k of Object.keys(capEnv.fns)) {
@@ -427,6 +466,7 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
         fail(`未知一元运算 ${e.op}`, e.line, 1, prog.sourceName);
       }
       case 'mem': {
+        if (BLOCKED_KEYS.has(e.key)) fail(`禁止访问原型链属性 ${e.key}`, e.line, 1, prog.sourceName);
         const obj = evalExpr(e.obj, env);
         if (obj == null) fail(`读取字段 ${e.key} 失败：值是 ${obj === null ? 'null' : 'undefined'}`, e.line, 1, prog.sourceName);
         return obj[e.key];
@@ -434,13 +474,17 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
       case 'idx': {
         const obj = evalExpr(e.obj, env);
         const i = evalExpr(e.idx, env);
+        if (typeof i === 'string' && BLOCKED_KEYS.has(i)) fail(`禁止访问原型链属性 ${i}`, e.line, 1, prog.sourceName);
         if (obj == null) fail('下标读取失败：值是 null/undefined', e.line, 1, prog.sourceName);
         return obj[i];
       }
       case 'arr': return e.items.map((x) => evalExpr(x, env));
       case 'obj': {
         const o = {};
-        for (const [k, v] of e.pairs) o[k] = evalExpr(v, env);
+        for (const [k, v] of e.pairs) {
+          if (BLOCKED_KEYS.has(k)) fail(`对象字面量禁止写 ${k}（原型链保护）`, e.line, 1, prog.sourceName);
+          o[k] = evalExpr(v, env);
+        }
         return o;
       }
       default:
@@ -705,6 +749,7 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
   function setPathCopy(root, keys, val, line) {
     if (!keys.length) return val;
     const k = keys[0];
+    if (typeof k === 'string' && BLOCKED_KEYS.has(k)) fail(`禁止写原型链属性 ${k}`, line, 1, prog.sourceName);
     if (root == null || typeof root !== 'object') {
       fail(`赋值路径经过非对象值（${String(root)}）`, line, 1, prog.sourceName);
     }
@@ -789,6 +834,10 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
     dispose() {
       alive = false;
       dirty.clear();
+      /* 页面级清理：window 监听 / hotkey 等一律随页面离场回收 */
+      for (const d of [...disposers]) { try { d(); } catch { /* 单个清理失败不扩散 */ } }
+      disposers.clear();
+      pointer.x = 0; pointer.y = 0;
       /* 定时器全部停止：页面离场后绝不留下后台回调 */
       for (const stop of [...timerStops]) stop();
       timerStops.clear();
@@ -801,6 +850,10 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
       cells.clear();
       fnTable.clear();
     },
+    addDisposer(fn) { if (typeof fn === 'function') disposers.add(fn); },
+    pointer,
+    drag: dragState,
+    provideBuiltins(obj) { Object.assign(builtins, obj); },
     inspect() {
       const out = {};
       for (const [k, c] of cells) out[k] = c.value;

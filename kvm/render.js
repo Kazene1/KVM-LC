@@ -2,7 +2,7 @@
  * KVM_LC · 自研渲染器：IR → 原生 DOM（createElement + textContent，不用 innerHTML）
  * 从内核单文件按层拆出；公共 API 统一经 kvm.js 门面导出。
  * ================================================================== */
-import { fail, TAGS, EVENTS, strOf, ATTR_ALIAS, BOOL_ATTRS, nativeTagOf, safeUrl } from './core.js';
+import { fail, TAGS, EVENTS, strOf, ATTR_ALIAS, BOOL_ATTRS, MAX_NODES, nativeTagOf, safeUrl } from './core.js';
 
 /* ==================================================================
  * 自研渲染器：把 IR 画成原生 DOM（不使用 innerHTML，页面内容一律
@@ -10,6 +10,90 @@ import { fail, TAGS, EVENTS, strOf, ATTR_ALIAS, BOOL_ATTRS, nativeTagOf, safeUrl
  * ================================================================== */
 export function render(prog, rootEl, runtime, doc = globalThis.document) {
   if (!doc) fail('渲染需要 document 环境', 0, 0, prog.sourceName);
+
+  /* ---- 画板：board* 内建（虚拟机提供的 canvas 通道，页面拿不到裸 ctx） ---- */
+  const pens = new Map();
+  const ctxOf = (id) => {
+    const elx = typeof doc.getElementById === 'function' ? doc.getElementById(String(id)) : null;
+    if (!elx || typeof elx.getContext !== 'function') {
+      fail(`找不到画板（board 要写 id="..."，收到 ${String(id)}）`, 0, 1, prog.sourceName);
+    }
+    const ctx = elx.getContext('2d');
+    if (!ctx) fail(`画板 id=${id} 不支持 2d 绘图`, 0, 1, prog.sourceName);
+    return { el: elx, ctx };
+  };
+  const penOf = (id) => pens.get(String(id)) || { color: '#16213e', width: 2 };
+  const num = (v) => Number(v) || 0;
+  runtime.provideBuiltins({
+    boardClr: (id) => {
+      const { el, ctx } = ctxOf(id);
+      ctx.clearRect(0, 0, el.width || 300, el.height || 150);
+      return true;
+    },
+    boardPen: (id, color, width) => {
+      pens.set(String(id), { color: strOf(color || '#16213e'), width: Math.max(0.1, num(width) || 2) });
+      return true;
+    },
+    boardLine: (id, x1, y1, x2, y2) => {
+      const { ctx } = ctxOf(id); const p = penOf(id);
+      ctx.strokeStyle = p.color; ctx.lineWidth = p.width;
+      ctx.beginPath(); ctx.moveTo(num(x1), num(y1)); ctx.lineTo(num(x2), num(y2)); ctx.stroke();
+      return true;
+    },
+    boardBox: (id, x, y, w, h) => {
+      const { ctx } = ctxOf(id); const p = penOf(id);
+      ctx.strokeStyle = p.color; ctx.lineWidth = p.width;
+      ctx.strokeRect(num(x), num(y), num(w), num(h));
+      return true;
+    },
+    boardFill: (id, x, y, w, h) => {
+      const { ctx } = ctxOf(id); const p = penOf(id);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(num(x), num(y), num(w), num(h));
+      return true;
+    },
+    boardDot: (id, x, y, r) => {
+      const { ctx } = ctxOf(id); const p = penOf(id);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(num(x), num(y), Math.abs(num(r)), 0, Math.PI * 2); ctx.fill();
+      return true;
+    },
+    boardTxt: (id, x, y, text) => {
+      const { ctx } = ctxOf(id); const p = penOf(id);
+      ctx.fillStyle = p.color;
+      ctx.font = `${p.width * 6}px sans-serif`;
+      ctx.fillText(strOf(text), num(x), num(y));
+      return true;
+    },
+    boardX: (id) => {
+      const { el } = ctxOf(id);
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0 };
+      return ptr.x - rect.left;
+    },
+    boardY: (id) => {
+      const { el } = ctxOf(id);
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { top: 0 };
+      return ptr.y - rect.top;
+    },
+  });
+  runtime.addDisposer(() => pens.clear());
+
+  /* 指针坐标跟踪：mouseX()/mouseY() 的数据源（随页面 dispose 回收） */
+  const view = doc.defaultView || (typeof window !== 'undefined' ? window : null);
+  const ptr = runtime.pointer;
+  if (view && ptr) {
+    const track = (ev) => {
+      if (ev && typeof ev.clientX === 'number') { ptr.x = ev.clientX; ptr.y = ev.clientY; }
+    };
+    view.addEventListener('pointerdown', track);
+    view.addEventListener('pointermove', track);
+    view.addEventListener('pointerup', track);
+    runtime.addDisposer(() => {
+      view.removeEventListener('pointerdown', track);
+      view.removeEventListener('pointermove', track);
+      view.removeEventListener('pointerup', track);
+    });
+  }
   const styleEl = doc.createElement('style');
   styleEl.setAttribute('data-kvm-style', prog.page.name);
   styleEl.textContent = prog.css;
@@ -53,6 +137,9 @@ function buildNode(node, parent, env, scope, ctx, before) {
   const meta = TAGS[node.tag];
   const el = doc.createElement(nativeTagOf(node));
   runtime.counters.elements++;
+  if (runtime.counters.elements > MAX_NODES) {
+    fail(`页面元素超过 ${MAX_NODES} 个上限`, node.line, 1, ctx.runtime.prog.sourceName);
+  }
   el.className = meta.cls;
   if (meta.init) for (const k of Object.keys(meta.init)) el.setAttribute(k, meta.init[k]);
 
@@ -62,6 +149,7 @@ function buildNode(node, parent, env, scope, ctx, before) {
     if (a.kind !== 'static') continue;
     if (a.name === 'cls') { if (a.value) staticCls.push(a.value); continue; }
     if (a.name === 'lvl') continue; // lvl 只决定标签级别
+    if (a.name === 'drag') continue; // drag 在下方单独接线（拖放载荷）
     if (a.name === 'new') {
       /* new=1 → 安全新窗口：target=_blank + rel=noopener（页面永远拿不到原窗句柄） */
       if (a.value == 1) {
@@ -79,11 +167,31 @@ function buildNode(node, parent, env, scope, ctx, before) {
     el.setAttribute(attrName, attrVal);
   }
   if (staticCls.length) el.className = `${meta.cls} ${staticCls.join(' ')}`;
+
+  /* 拖动载荷：drag=表达式（dragstart 时求值 → 虚拟机记录 + dataTransfer） */
+  const dragAttr = node.attrs.find((x) => x.name === 'drag');
+  if (dragAttr) {
+    el.setAttribute('draggable', 'true');
+    const payloadOf = () => (dragAttr.kind === 'static'
+      ? strOf(dragAttr.value)
+      : strOf(compose(dragAttr.parts, env, runtime)));
+    el.addEventListener('dragstart', (ev) => {
+      const p = payloadOf();
+      runtime.drag.payload = p;
+      try {
+        if (ev.dataTransfer) {
+          ev.dataTransfer.setData('text/kvm', p);
+          ev.dataTransfer.effectAllowed = 'copy';
+        }
+      } catch { /* 某些环境禁用 dataTransfer：载荷仍走虚拟机记录 */ }
+    });
+  }
   const baseCls = () => `${meta.cls}${staticCls.length ? ' ' + staticCls.join(' ') : ''}`;
 
   /* 第二遍：动态属性 / 显示 / 绑定 / 事件 */
   for (const a of node.attrs) {
     if (a.kind === 'dyn') {
+      if (a.name === 'drag') continue; // drag 载荷在 dragstart 时求值，不做响应式绑定
       const name = ATTR_ALIAS[a.name] || (a.name === 'hint' ? 'placeholder' : a.name);
       const isBool = BOOL_ATTRS.has(a.name);
       const isNew = a.name === 'new';
@@ -155,6 +263,53 @@ function buildNode(node, parent, env, scope, ctx, before) {
       };
       if (native === '__enter__') {
         el.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') listener(); });
+      } else if (native === 'contextmenu') {
+        /* 右键：虚拟机接管菜单（页面自绘菜单），原生菜单不再弹出 */
+        el.addEventListener('contextmenu', (ev) => { ev.preventDefault(); listener(); });
+      } else if (native === '__resize__') {
+        /* 窗口尺寸：挂 window，随元素作用域销毁回收 */
+        const target = view || (typeof window !== 'undefined' ? window : null);
+        if (target) {
+          const h = () => listener();
+          target.addEventListener('resize', h);
+          const cleanup = () => target.removeEventListener('resize', h);
+          if (scope && scope.cleanups) scope.cleanups.push(cleanup);
+          else runtime.addDisposer(cleanup);
+        }
+      } else if (native === 'drop') {
+        /* 放置目标：自动允许 drop、记录载荷，再交给页面处理器 */
+        el.addEventListener('dragover', (ev) => {
+          try { if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy'; } catch { /* dt 不可用 */ }
+          ev.preventDefault();
+        });
+        el.addEventListener('drop', (ev) => {
+          ev.preventDefault();
+          let p = '';
+          try { if (ev.dataTransfer) p = ev.dataTransfer.getData('text/kvm') || ''; } catch { /* dt 不可用 */ }
+          runtime.drag.payload = p;
+          listener();
+        });
+        const overE = node.attrs.find((x) => x.kind === 'on' && x.ev === 'over');
+        if (overE) {
+          el.addEventListener('dragover', () => {
+            if (!runtime.isTripped(overE.call)) runtime.runCall(overE.call, env);
+          });
+        }
+        const outE = node.attrs.find((x) => x.kind === 'on' && x.ev === 'out');
+        if (outE) {
+          el.addEventListener('dragleave', () => {
+            if (!runtime.isTripped(outE.call)) runtime.runCall(outE.call, env);
+          });
+        }
+      } else if (native === '__key__') {
+        const keyAttr = node.attrs.find((x) => x.name === 'key');
+        const want = keyAttr && keyAttr.kind === 'static' ? String(keyAttr.value) : null;
+        el.addEventListener('keydown', (ev) => {
+          if (want == null) return;
+          const hit = ev.key === want
+            || (want.length === 1 && String(ev.key ?? '').toLowerCase() === want.toLowerCase());
+          if (hit) listener();
+        });
       } else {
         el.addEventListener(native, listener);
       }

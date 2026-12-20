@@ -1436,6 +1436,177 @@ test('@skin：pos 定位 / hover 修饰 / blur / trans', () => {
   assert.ok(p.css.includes('transition:all 0.3'), 'trans 特殊编译');
 });
 
+/* ================================================================ v0.5：原生级表达力 + 兜底加固 */
+console.log('\n[14] v0.5：原生能做的都能做 + 写烂了也兜底');
+
+test('原型链保护（静态）：constructor/__proto__/prototype 四路拦截', () => {
+  assert.throws(() => parse('@mind\n  fn f { return {}.constructor }\n@done\n', 't.kvm'), /禁止访问原型链属性/);
+  assert.throws(() => parse('@mind\n  state o = {}\n  fn f { return o["__proto__"] }\n@done\n', 't.kvm'), /禁止访问原型链属性/);
+  assert.throws(() => parse('@mind\n  fn f { let x = {__proto__: 1} }\n@done\n', 't.kvm'), /对象字面量禁止写/);
+  assert.throws(() => parse('@mind\n  state o = {}\n  fn f { o.constructor = 1 }\n@done\n', 't.kvm'), /禁止写原型链属性/);
+  // 正常字段完全不受影响
+  const r = rt('@mind\n  state d = {name: "甲", score: 9}\n  fn f { return d.name + str(d.score) }\n@done\n');
+  assert.equal(r.call('f'), '甲9');
+});
+
+test('原型链保护（动态）：运行期下标访问被拦', () => {
+  const r = rt('@mind\n  state o = {}\n  fn f(k) { return o[k] }\n@done\n');
+  assert.throws(() => r.call('f', 'constructor'), /禁止访问原型链属性/);
+  assert.throws(() => r.call('f', '__proto__'), /禁止访问原型链属性/);
+});
+
+test('产物转义：页面字符串里的 </style> / </script> 破不了文档', () => {
+  const t = translate('@page t\n@body\n  box "hi"\n@done\n', { sourceName: 't.kvm' });
+  t.css += '/* </style><script>alert(1)</script> */';
+  t.js += '// "</script><!--x-->"';
+  const html = assemble(t, { title: 'x' });
+  assert.ok(!html.includes('</style><script>'), 'style 未被提前闭合');
+  assert.ok(html.includes('<\\/style'), 'css 已转义');
+  assert.ok(!html.includes('</script><!--'), 'script 未被提前闭合');
+  assert.ok(html.includes('<\\/script'), 'js 已转义');
+});
+
+test('事件词表 v0.5：scroll/right/resize/key/move/drag/drop 全部可解析', () => {
+  const p = parse(`@page t
+@body
+  box on:scroll=go "滚"
+  box on:right=go "右键"
+  box on:resize=go "窗口"
+  box on:key=go key="Escape" "_esc"
+  board id="cv" w="300" h="200" on:move=draw
+  box drag="payload" on:drag=go "拖"
+  box on:drop=go "放"
+  aud src="a.mp3" auto=1 loop=1
+@done
+@mind
+  fn go { }
+  fn draw { }
+@done
+`, 't.kvm');
+  assert.equal(p.body.children.length, 8);
+});
+
+test('on:key 必须配 key="按键名"（静态校验）', () => {
+  assert.throws(() => parse('@page t\n@body\n  box on:key=go "x"\n@done\n', 't.kvm'), /on:key 需要配 key=/);
+  assert.throws(() => parse('@page t\n@body\n  box on:key=go key="{{ k }}" "x"\n@done\n', 't.kvm'), /key= 只接受静态值/);
+});
+
+test('hotkey / mouseX / mouseY / dropped 内建（页面可调，虚拟机登记）', () => {
+  const r = rt(`@mind
+  state log = ""
+  fn save { log = log + "S" }
+  fn go {
+    hotkey("ctrl+s", save)
+    log = log + str(mouseX()) + "/" + str(mouseY()) + "/" + dropped()
+  }
+@done
+`);
+  r.call('go');
+  assert.equal(r.get('log'), '0/0/');
+});
+
+test('@skin v0.5：anim/dur/ease 动画 + wide/narrow 响应式', () => {
+  const p = parse(`@skin
+  box anim=spin dur=2s ease=linear
+  wide box flow=row
+  narrow col flow=col
+  hover wide box bg=red
+@done
+`, 'a.kvm');
+  assert.ok(p.css.includes('animation-name:kvm-spin'), 'anim 预设');
+  assert.ok(p.css.includes('animation-duration:2s'), 'dur');
+  assert.ok(p.css.includes('animation-timing-function:linear'), 'ease');
+  assert.ok(p.css.includes('@media (min-width: 768px)'), 'wide 媒体查询');
+  assert.ok(p.css.includes('@media (max-width: 767px)'), 'narrow 媒体查询');
+  assert.ok(p.css.includes(':hover'), 'hover 可叠加');
+  assert.ok(p.css.includes('@keyframes kvm-spin'), '内核自带 keyframes');
+  assert.throws(() => parse('@skin\n  box anim=fly\n@done\n', 'a.kvm'), /anim 只接受预设/);
+});
+
+test('画板运行期：boardPen/boardFill/boardClr 走虚拟机通道（拿不到裸 ctx）', () => {
+  const doc = makeDoc();
+  const ops = [];
+  const ctxMock = {
+    fillStyle: '', strokeStyle: '', lineWidth: 0, font: '',
+    clearRect: (...a) => ops.push(['clearRect', ...a]),
+    fillRect: (...a) => ops.push(['fillRect', ...a]),
+    strokeRect: (...a) => ops.push(['strokeRect', ...a]),
+    beginPath: () => ops.push(['beginPath']),
+    moveTo: (...a) => ops.push(['moveTo', ...a]),
+    lineTo: (...a) => ops.push(['lineTo', ...a]),
+    stroke: () => ops.push(['stroke']),
+    arc: (...a) => ops.push(['arc', ...a]),
+    fill: () => ops.push(['fill']),
+    fillText: (...a) => ops.push(['fillText', ...a]),
+  };
+  const cv = {
+    width: 300, height: 150,
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    getContext: () => ctxMock,
+  };
+  doc.getElementById = (id) => (String(id) === 'cv' ? cv : null);
+  const root = doc.createElement('div');
+  const src = `@page t
+@body
+  board id="cv" w="300" h="150"
+  btn on:tap=draw "画"
+@done
+@mind
+  fn draw {
+    boardPen("cv", "red", 3)
+    boardFill("cv", 1, 2, 30, 40)
+    boardBox("cv", 5, 6, 7, 8)
+    boardClr("cv")
+  }
+@done
+`;
+  mount(src, root, { document: doc, sourceName: 't.kvm', hooks });
+  findTags(root, 'button')[0].fire('click');
+  const fill = ops.find((o) => o[0] === 'fillRect');
+  assert.ok(fill, 'fillRect 被调用');
+  assert.deepEqual(fill.slice(1), [1, 2, 30, 40]);
+  assert.equal(ctxMock.fillStyle, 'red', 'boardPen 生效');
+  const box = ops.find((o) => o[0] === 'strokeRect');
+  assert.ok(box && box[1] === 5 && box[2] === 6, 'boardBox 描边');
+  assert.equal(ctxMock.lineWidth, 3, 'boardBox 用笔宽');
+  assert.ok(ops.some((o) => o[0] === 'clearRect'), 'boardClr 生效');
+});
+
+test('画板占位：无 DOM 环境受控报错（页面不裸崩）', () => {
+  const r = rt('@mind\n  fn go { boardClr("nope") }\n@done\n');
+  assert.throws(() => r.call('go'), /画板需要先渲染页面|找不到画板/);
+});
+
+test('导出通道 v0.5：hotkey/board*/dropped/mouseX/__idx/元素计数全进产物', () => {
+  const t = translate(`@page t
+@body
+  board id="cv" w="100" h="80"
+  box drag="x" on:drop=go on:right=go "放"
+@done
+@mind
+  fn go {
+    let p = dropped()
+    hotkey("ctrl+s", go)
+  }
+@done
+`, { sourceName: 't.kvm' });
+  for (const s of [
+    'function hotkey(', 'function boardClr(', 'function boardDot(', 'function boardTxt(',
+    'function dropped(', 'function mouseX(', 'function __idx(',
+    '元素超过 20000', 'draggable', '__drag.payload', "'contextmenu'",
+    'F.go.apply(null, arguments)',
+  ]) assert.ok(t.js.includes(s), `产物缺少 ${s}`);
+  assert.ok(t.html.includes('<canvas'), 'board → canvas');
+  assert.ok(t.html.includes('width="100"'), 'w → width 属性');
+});
+
+test('导出通道：aud 标签 + loop 属性', () => {
+  const t = translate('@page t\n@body\n  aud src="a.mp3" auto=1 mute=1 loop=1\n@done\n', { sourceName: 't.kvm' });
+  assert.ok(t.html.includes('<audio'), 'aud → audio');
+  assert.ok(t.html.includes('autoplay') && t.html.includes('muted'), 'auto/mute 别名');
+  assert.ok(t.html.includes('loop'), 'loop 属性');
+});
+
 /* ================================================================ 汇总 */
 console.log(`\n========================================`);
 console.log(`通过 ${passed} · 失败 ${failed} · 合计 ${passed + failed}`);
