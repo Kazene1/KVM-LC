@@ -19,6 +19,26 @@
 
 export const VERSION = '0.2.0';
 
+/* 属性别名：自有属性词 → 原生属性名（渲染与导出共用） */
+export const ATTR_ALIAS = {
+  off: 'disabled', lock: 'readonly',
+  tip: 'title', lines: 'rows', auto: 'autoplay', mute: 'muted',
+  w: 'width', h: 'height', /* board/vid 的像素尺寸属性 */
+};
+/* 布尔属性：真值 = 写入（空串），假值 = 移除 */
+export const BOOL_ATTRS = new Set(['off', 'new']);
+
+/* 原型链保护：这三个键在 读/写/字面量/赋值路径 上一律拒绝（防原型污染与逃逸） */
+export const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/* DOM 元素总量上限：写烂的页面也别想把浏览器拖垮 */
+export const MAX_NODES = 20000;
+
+/* —— 资源配额（隔离护栏：再烂的页面也冲不破这些上限） —— */
+export const MAX_STR = 1000000;    // 单个字符串上限（防 s=s+s 膨胀炸弹）
+export const MAX_ARR = 100000;     // 单个数组上限
+export const MAX_TIMERS = 1000;    // 同页定时器上限
+
 /* ------------------------------------------------------------------ 错误 */
 export class KvmError extends Error {
   constructor(msg, line = 0, col = 0, sourceName = '') {
@@ -48,10 +68,18 @@ export const TAGS = {
   link:  { native: 'a', cls: 'kvm-link' },
   list:  { native: 'ul', cls: 'kvm-list' },
   item:  { native: 'li', cls: 'kvm-item' },
+  grid:  { native: 'div', cls: 'kvm-grid' },
+  table: { native: 'table', cls: 'kvm-table' },
+  trow:  { native: 'tr', cls: 'kvm-trow' },
+  tcell: { native: 'td', cls: 'kvm-tcell' },  // head=1 → th（见 nativeTagOf）
+  vid:   { native: 'video', cls: 'kvm-vid', void: true, init: { controls: '' } },
+  aud:   { native: 'audio', cls: 'kvm-aud', void: true, init: { controls: '' } },
+  board: { native: 'canvas', cls: 'kvm-board', void: true },
 };
 
 export const NATIVE_TAG_HINT = new Set([
   'div', 'span', 'p', 'a', 'img', 'input', 'button', 'ul', 'ol', 'li', 'h1', 'h2',
+  'table', 'tr', 'td', 'th', 'video', 'audio', 'textarea', 'select', 'label',
   'h3', 'h4', 'h5', 'h6', 'table', 'tr', 'td', 'th', 'form', 'label', 'select',
   'option', 'textarea', 'script', 'style', 'link', 'meta', 'body', 'html', 'head',
   'section', 'header', 'footer', 'nav', 'main', 'article', 'aside', 'strong', 'em',
@@ -86,6 +114,24 @@ export const SKIN_PROPS = {
   rotate:  { css: 'transform', special: 'rotate' },
   font:    { css: 'font-family' },
   deco:    { css: 'text-decoration' },
+  /* —— v0.4 扩容 —— */
+  pos:     { css: 'position', special: 'pos' },
+  top:     { css: 'top', unit: 'px' },
+  left:    { css: 'left', unit: 'px' },
+  right:   { css: 'right', unit: 'px' },
+  bottom:  { css: 'bottom', unit: 'px' },
+  blur:    { css: 'filter', special: 'blur' },
+  trans:   { css: 'transition', special: 'trans' },
+  aspect:  { css: 'aspect-ratio' },
+  fit:     { css: 'object-fit' },
+  sel:     { css: 'user-select' },
+  cols:    { css: 'grid-template-columns', special: 'cols' },
+  bgimg:   { css: 'background-image', special: 'bgimg' },
+  /* —— v0.5 动画（预设 keyframes 由内核自带） —— */
+  anim:    { css: 'animation-name', special: 'anim' },
+  dur:     { css: 'animation-duration', special: 'dur' },
+  delay:   { css: 'animation-delay', special: 'dur' },
+  ease:    { css: 'animation-timing-function' },
 };
 
 /* 事件词表：自有事件名 → 原生事件名 */
@@ -96,6 +142,17 @@ export const EVENTS = {
   enter: '__enter__',   // keydown 过滤 Enter
   focus: 'focus',
   blur: 'blur',
+  dbl: 'dblclick',
+  over: 'pointerover',
+  out: 'pointerout',
+  long: '__long__',   // 长按（渲染器合成：按下 500ms）
+  move: 'pointermove', // 元素内指针移动（画板连续绘制）
+  scroll: 'scroll',    // 元素滚动（列表懒加载等）
+  right: 'contextmenu', // 右键（虚拟机自动接管菜单）
+  resize: '__resize__', // 窗口尺寸变化（挂 window，随页面回收）
+  key: '__key__',      // 按键（必须配 key="..." 过滤）
+  drag: 'dragstart',   // 拖动开始（配 drag=表达式 载荷）
+  drop: 'drop',        // 放置（虚拟机自动允许 drop 并记录载荷，dropped() 取）
 };
 
 /* 内核默认样式（VM 注入，先于页面 @skin） */
@@ -112,13 +169,34 @@ export const KERNEL_CSS = `
 .kvm-field:focus,.kvm-area:focus{border-color:#2563eb}
 .kvm-check{accent-color:#2563eb}
 .kvm-list{list-style:none;margin:0;padding:0}
+.kvm-grid{display:grid;box-sizing:border-box}
+.kvm-table{border-collapse:collapse;box-sizing:border-box}
+.kvm-trow{box-sizing:border-box}
+.kvm-tcell{box-sizing:border-box;padding:8px 12px;border:1px solid #334155;text-align:left}
+.kvm-vid{max-width:100%;box-sizing:border-box}
 .kvm-link{color:#60a5fa}
 .kvm-img{max-width:100%}
+.kvm-aud{max-width:100%;box-sizing:border-box}
+.kvm-board{display:block;box-sizing:border-box;background:#0b1220}
+/* v0.5 动画预设（anim=名字 配 dur=毫秒） */
+@keyframes kvm-fadein{from{opacity:0}to{opacity:1}}
+@keyframes kvm-slidein{from{opacity:0;transform:translateX(-24px)}to{opacity:1;transform:none}}
+@keyframes kvm-slideup{from{opacity:0;transform:translateY(24px)}to{opacity:1;transform:none}}
+@keyframes kvm-pulse{0%,100%{opacity:1}50%{opacity:.55}}
+@keyframes kvm-bounce{0%,100%{transform:translateY(0)}50%{transform:translateY(-10px)}}
+@keyframes kvm-spin{to{transform:rotate(360deg)}}
+@keyframes kvm-shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+@keyframes kvm-pop{0%{transform:scale(.85);opacity:0}100%{transform:scale(1);opacity:1}}
+@keyframes kvm-zoom{0%{transform:scale(.5);opacity:0}100%{transform:scale(1);opacity:1}}
 `.trim();
 
 export function nativeTagOf(node) {
   const meta = TAGS[node.tag];
   let tag = meta.native;
+  if (node.tag === 'tcell') {
+    const headAttr = node.attrs.find((a) => a.name === 'head' && a.kind === 'static');
+    if (headAttr && headAttr.value !== '0' && headAttr.value !== '') tag = 'th';
+  }
   if (node.tag === 'title') {
     const lvlAttr = node.attrs.find((a) => a.name === 'lvl');
     const lvl = lvlAttr && lvlAttr.kind === 'static' ? Number(lvlAttr.value) : 1;

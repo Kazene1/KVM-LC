@@ -169,6 +169,63 @@ KVM.CAPS / KVM.CAP_GATE     // 能力表（唯一事实源）与 函数→能力
 
 演示：`http://localhost:8080/#/caps.kvm`（存档、通知、剪贴板、视口、声音、分享）。
 
+## 语法大扩容与隔离加固（v0.4）
+
+**语法足够写复杂网页**（虚拟机负责翻译成浏览器认识的原生三元组）：
+
+- **循环与控制**：`while` / `break` / `continue`（写在循环外编译期报错；`while`
+  10 000 轮熔断）；
+- **内建函数 60+**：字符串（`split replace at startsWith endsWith includes repeat
+  slice concat idxOf first last rev`）、数组算法（`sum map filter sortBy`——参数位
+  直接写 `fn` 名）、数学类型（`clamp sqrt pow rand fixed type`）、编解码
+  （`encode/decode` JSON 互转）、时间（`day clock weekday` 零参数取当前时间）、
+  审计（`stats()`）；
+- **新标签**：`grid`（网格）、`table / trow / tcell`（表格，`head=1` → `th`）、
+  `vid`（视频，`auto/mute`）；
+- **新属性**：`tip`(→title) `lines`(→rows) `off`(→disabled) `lock`(→readonly)
+  `min max step` `new`（新窗口 + 自动 `rel=noopener`）`head`；
+- **新事件**：`on:dbl` 双击、`on:long` 长按（500ms 合成）、`on:over / on:out`；
+- **新样式词**：`pos top left right bottom blur trans aspect fit sel cols bgimg`
+  ＋ 状态修饰词 `hover / focus / active` 写在选择器最前（如 `hover box flow=col`）。
+
+**隔离同样加固**（再烂的页面也冲不破）：
+
+| 护栏 | 上限 | 拦什么 |
+| --- | --- | --- |
+| 字符串长度 | 1 000 000 字符 | `s = s + s` 指数膨胀撑爆内存 |
+| 数组长度 | 100 000 项 | 无脑 `push` 吃满内存 |
+| 页面定时器 | 1 000 个同时在册 | `after` 滥建（触发后自动销账） |
+| `while` 轮数 | 10 000 轮 | 条件写错的死循环 |
+| 能力审计 | `stats().caps` | 每次浏览器功能调用按函数记账（含被拒绝的尝试），页面可自查 |
+| 长按 / 新窗口 | 渲染器合成 | `on:long` 500ms 才触发；`new=1` 强制 `_blank + noopener`，页面拿不到原窗句柄 |
+
+## 原生级表达力与兜底加固（v0.5）
+
+**原生 HTML/CSS/JS 能做的，KVM_LC 也能做**（全部经虚拟机翻译，页面零原生语法）：
+
+| 原生能力 | KVM_LC 写法 |
+| --- | --- |
+| Canvas 绘图 | `board` 标签 + `boardClr/boardPen/boardLine/boardBox/boardFill/boardDot/boardTxt`（页面拿不到裸 ctx）+ `boardX/boardY` 指针相对坐标 |
+| 文件拖放 | `drag=表达式` 载荷 · `on:drag` 拖起 · `on:drop` 放下（自动允许 drop）· `dropped()` 取载荷 · `on:over/out` 拖拽悬停反馈 |
+| 快捷键 | `hotkey("ctrl+s", 处理函数)`（虚拟机登记，dispose 全回收）· 元素级 `on:key=fn key="Escape"` |
+| 滚动/右键/窗口 | `on:scroll` · `on:right`（自动接管右键菜单）· `on:resize`（挂 window，随页面回收） |
+| 指针绘制 | `on:move`（元素内移动）+ `mouseX()/mouseY()` |
+| 音频 | `aud` 标签（`auto/mute/loop`） |
+| 动画 | `anim=spin/fadein/slidein/slideup/pulse/bounce/shake/pop/zoom` + `dur=2s` `delay` `ease`（keyframes 内核自带） |
+| 响应式 | 选择器修饰词 `wide`（≥768px）/ `narrow`（<768px），可与 `hover/focus/active` 叠加 |
+
+**兜底再加固（写烂了、有泄漏、有安全问题也冲不破）**：
+
+| 防线 | 行为 |
+| --- | --- |
+| 原型链保护 | `__proto__ / constructor / prototype` 在**读、写、字面量、赋值路径**四路拦截（编译期 + 运行期 + 导出通道三层），页面摸不到原型链 |
+| DOM 元素上限 | 20 000 个（运行期与导出通道都计数），超限受控报错而非浏览器卡死 |
+| 产物转义 | 页面字符串含 `</style> / </script> / <!--` 时产物自动转义，破不了单文件文档结构 |
+| 全仓审计加固（v0.5.1） | 服务器错误页反射转义（防 XSS）；样式值禁 `; { } < >` 与换行（防 CSS 注入）；`sourceName` 进产物前转义（防 JS 注入）；`range` 先检查后分配、`join/str/split` 补 100 万/10 万封顶、HTTP 响应体 2MB 上限、结构/语句嵌套 500/300 层上限（全部 KvmError 受控） |
+| 网络护栏 | HTTP **15 秒超时自动中止**（悬挂请求不吃内存）+ **32 路并发上限**，失败走受控回调 |
+| 指针/快捷键/画笔清理 | window 监听、hotkey、拖放状态、画笔缓存全部登记，页面 dispose 一律回收 |
+| 既有兜底 | 故障日志 300 条封顶、字符串 100 万字符、数组 10 万项、定时器 1000 个、`while` 10000 轮、效果 10 万配额（见 v0.4） |
+
 ## 故障内核：写得烂也兜底（v0.2）
 
 页面代码可以写得很烂，坏掉的永远只是局部 —— 虚拟机负责兜底：
@@ -184,8 +241,9 @@ KVM.CAPS / KVM.CAP_GATE     // 能力表（唯一事实源）与 函数→能力
 | 泄漏清扫 | `stats()` 账本（状态/效果/作用域/定时器/节点/故障），`sweep()` 回收孤儿，boot 每 30s 自动清扫 |
 | 故障浮层 | `faults` 统一计数留痕，boot 在右下角画 ⚡ 提示（`faultOverlay:false` 可关） |
 
-执行护栏（编译期与运行期双重）：单次事件 200 000 步、`for` 10 000 项、调用深度 100、
-表达式深度 100、flush 风暴熔断 500 轮。
+执行护栏（编译期与运行期双重）：单次事件 200 000 步、`for` 10 000 项、`while` 10 000 轮、
+调用深度 100、表达式深度 100、flush 风暴熔断 500 轮、字符串 100 万字符、数组 10 万项、
+定时器 1000 个（见上表）。
 
 ## 大型项目怎么组织
 

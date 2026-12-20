@@ -5,6 +5,7 @@
 import {
   fail, KvmError, strOf, faults,
   EFFECT_FAULT_LIMIT, HANDLER_FAULT_LIMIT, STORM_ROUNDS,
+  MAX_STR, MAX_ARR, MAX_TIMERS, BLOCKED_KEYS,
 } from './core.js';
 import { lvalueRoot, lvaluePath } from './mind.js';
 import { createCapEnv } from './caps.js';
@@ -27,7 +28,11 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
   let callDepth = 0;
 
   /* 故障内核账本 */
-  const counters = { flushes: 0, elements: 0, scopes: 0, timers: 0 };
+  const counters = { flushes: 0, elements: 0, scopes: 0, timers: 0, caps: 0 };
+  const capAudit = {}; // 按能力函数逐项记账：stats().caps.save 等
+  const disposers = new Set();   // 页面级清理（window 监听、hotkey 等）
+  const pointer = { x: 0, y: 0 }; // 最近一次指针坐标（mouseX/mouseY 数据源）
+  const dragState = { payload: '' }; // 最近一次拖放载荷（dropped() 数据源）
   const allEffects = new Set();
   let aliveEffects = 0;
   let warned80 = false;
@@ -69,7 +74,11 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
     queueMicrotask(() => { flushScheduled = false; flush(); });
   }
 
+  let flushing = false;
   function flush() {
+    if (flushing) return; // 重入保护：内层（如 map 回调）交由外层循环处理脏队列
+    flushing = true;
+    try {
     budget = MAX_STEPS;
     counters.flushes++;
     let guard = 0;
@@ -102,6 +111,9 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
           }
         }
       }
+    }
+    } finally {
+      flushing = false;
     }
   }
 
@@ -144,7 +156,7 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
   }
 
   function newScope(parent) {
-    const sc = { effects: [], parent: parent || null, alive: true };
+    const sc = { effects: [], cleanups: [], parent: parent || null, alive: true };
     counters.scopes++;
     sc.kill = () => {
       if (!sc.alive) return;
@@ -152,6 +164,8 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
       counters.scopes--;
       for (const e of sc.effects) e.kill();
       sc.effects.length = 0;
+      for (const fn of sc.cleanups) { try { fn(); } catch { /* 单个清理失败不扩散 */ } }
+      sc.cleanups.length = 0;
       if (sc.children) for (const c of sc.children) c.kill();
       if (sc.parent && sc.parent.children) {
         const i = sc.parent.children.indexOf(sc);
@@ -167,13 +181,42 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
   const builtins = {
     log: (...a) => { log(...a); return null; },
     len: (x) => (x == null ? 0 : x.length),
-    str: (v) => strOf(v),
+    str: (v) => {
+      if (Array.isArray(v)) {
+        let est = 0;
+        for (const x of v) {
+          est += (x == null ? 0 : String(x).length) + 1;
+          if (est > MAX_STR) fail(`字符串超过 ${MAX_STR} 字符上限`, 0, 0, prog.sourceName);
+        }
+      }
+      const s = strOf(v);
+      if (s.length > MAX_STR) fail(`字符串超过 ${MAX_STR} 字符上限`, 0, 0, prog.sourceName);
+      return s;
+    },
     num: (v) => { const n = Number(v); return Number.isNaN(n) ? 0 : n; },
     upper: (s) => String(s ?? '').toUpperCase(),
     lower: (s) => String(s ?? '').toLowerCase(),
     trim: (s) => String(s ?? '').trim(),
-    join: (a, sep) => (a || []).map(strOf).join(sep === undefined ? ',' : strOf(sep)),
-    push: (a, x) => (Array.isArray(a) ? a.concat([x]) : [...String(a), x]),
+    join: (a, sep) => {
+      const xs = Array.isArray(a) ? a : [];
+      const s = sep === undefined ? ',' : strOf(sep);
+      let out = '';
+      for (let i = 0; i < xs.length; i++) {
+        const piece = strOf(xs[i]);
+        if (out.length + piece.length + s.length > MAX_STR) {
+          fail(`字符串超过 ${MAX_STR} 字符上限`, 0, 0, prog.sourceName);
+        }
+        out += (i ? s : '') + piece;
+      }
+      return out;
+    },
+    push: (a, x) => {
+      if (Array.isArray(a)) {
+        if (a.length >= MAX_ARR) fail(`数组超过 ${MAX_ARR} 项上限`, 0, 0, prog.sourceName);
+        return a.concat([x]);
+      }
+      return [...String(a), x];
+    },
     remove: (a, i) => {
       if (Array.isArray(a)) { const n = a.slice(); n.splice(Number(i), 1); return n; }
       fail('remove 需要数组', 0, 0, prog.sourceName);
@@ -188,10 +231,169 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
     floor: Math.floor,
     ceil: Math.ceil,
     round: Math.round,
-    range: (a, b) => { const r = []; for (let i = a; i < b; i++) r.push(i); if (r.length > MAX_LOOP) fail('range 超过 10000 项', 0, 0, prog.sourceName); return r; },
+    range: (a, b) => {
+      if (b - a > MAX_LOOP) fail(`range 超过 ${MAX_LOOP} 项`, 0, 0, prog.sourceName); // 先检查再分配
+      const r = [];
+      for (let i = a; i < b; i++) r.push(i);
+      return r;
+    },
     title: (s) => { setTitle(strOf(s)); return null; },
     toast: (s) => { toast(strOf(s)); return null; },
     goto: (p) => { gotoPage(strOf(p)); return null; },
+
+    /* —— v0.4 表达力扩容：字符串 —— */
+    split: (s, sep) => {
+      const out = String(s ?? '').split(String(sep ?? ''));
+      if (out.length > MAX_ARR) fail(`数组超过 ${MAX_ARR} 项上限`, 0, 0, prog.sourceName);
+      return out;
+    },
+    replace: (s, from, to) => {
+      const f = String(from ?? '');
+      if (f === '') return String(s ?? ''); // 空模式：原样返回
+      return String(s ?? '').split(f).join(String(to ?? ''));
+    },
+    at: (s, i) => {
+      const str = String(s ?? '');
+      let n = Number(i) || 0;
+      if (n < 0) n = str.length + n; // 负数从尾部数
+      return str.charAt(n);
+    },
+    startsWith: (s, p) => String(s ?? '').startsWith(String(p ?? '')),
+    endsWith: (s, p) => String(s ?? '').endsWith(String(p ?? '')),
+    includes: (x, y) => (Array.isArray(x) ? x.includes(y) : String(x ?? '').includes(String(y ?? ''))),
+    repeat: (s, n) => {
+      const k = Math.max(0, Math.min(100000, Math.floor(Number(n) || 0)));
+      const out = String(s ?? '').repeat(k);
+      if (out.length > MAX_STR) fail(`字符串超过 ${MAX_STR} 字符上限`, 0, 0, prog.sourceName);
+      return out;
+    },
+    /* —— 数组与算法 —— */
+    slice: (a, from, to) => {
+      const to2 = to === undefined ? undefined : Number(to);
+      return Array.isArray(a) ? a.slice(Number(from), to2) : String(a ?? '').slice(Number(from), to2);
+    },
+    concat: (a, b) => {
+      if (Array.isArray(a)) {
+        const out = a.concat(Array.isArray(b) ? b : [b]);
+        if (out.length > MAX_ARR) fail(`数组超过 ${MAX_ARR} 项上限`, 0, 0, prog.sourceName);
+        return out;
+      }
+      const out = String(a ?? '') + String(b ?? '');
+      if (out.length > MAX_STR) fail(`字符串超过 ${MAX_STR} 字符上限`, 0, 0, prog.sourceName);
+      return out;
+    },
+    idxOf: (a, x) => (Array.isArray(a) ? a.indexOf(x) : String(a ?? '').indexOf(String(x))),
+    first: (a) => (Array.isArray(a) ? (a.length ? a[0] : null) : String(a ?? '').charAt(0)),
+    last: (a) => (Array.isArray(a) ? (a.length ? a[a.length - 1] : null) : String(a ?? '').slice(-1)),
+    rev: (a) => (Array.isArray(a) ? a.slice().reverse() : String(a ?? '').split('').reverse().join('')),
+    sortBy: (a, key) => {
+      /* sortBy(列表) 升序；sortBy(列表, "字段") 按字段；"-字段" 降序；sortBy(列表, fn) 按键函数 */
+      const out = (Array.isArray(a) ? a : []).slice();
+      let dec = false;
+      let kf;
+      if (key && typeof key === 'object' && typeof key.__fn === 'string') {
+        const n = key.__fn;
+        kf = (x) => invokeNamed(n, [x], 0);
+      } else if (typeof key === 'function') {
+        kf = key;
+      } else {
+        const ks = strOf(key);
+        dec = ks.charAt(0) === '-';
+        const field = dec ? ks.slice(1) : ks;
+        kf = field ? (x) => (x != null ? x[field] : null) : (x) => x;
+      }
+      out.sort((x, y) => {
+        const vx = kf(x);
+        const vy = kf(y);
+        const cmp = (typeof vx === 'number' && typeof vy === 'number')
+          ? vx - vy
+          : strOf(vx).localeCompare(strOf(vy));
+        return dec ? -cmp : cmp;
+      });
+      return out;
+    },
+    sum: (a) => (Array.isArray(a) ? a : []).reduce((s, x) => s + (Number(x) || 0), 0),
+    map: (a, f) => {
+      const name = fnNameOf(f);
+      const src = Array.isArray(a) ? a : String(a ?? '');
+      const out = [];
+      for (let i = 0; i < src.length; i++) out.push(invokeNamed(name, [src[i], i], 0));
+      return out;
+    },
+    filter: (a, f) => {
+      const name = fnNameOf(f);
+      const src = Array.isArray(a) ? a : String(a ?? '');
+      const out = [];
+      for (let i = 0; i < src.length; i++) if (invokeNamed(name, [src[i], i], 0)) out.push(src[i]);
+      return out;
+    },
+    /* —— 数学 / 类型 / 编码 —— */
+    clamp: (v, lo, hi) => Math.min(Math.max(Number(v), Number(lo)), Number(hi)),
+    type: (v) => {
+      if (v === null || v === undefined) return 'null';
+      if (Array.isArray(v)) return 'arr';
+      if (typeof v === 'number') return 'num';
+      if (typeof v === 'string') return 'str';
+      if (typeof v === 'boolean') return 'bool';
+      return 'obj';
+    },
+    encode: (v) => {
+      const s = JSON.stringify(v);
+      if (s && s.length > MAX_STR) fail(`字符串超过 ${MAX_STR} 字符上限`, 0, 0, prog.sourceName);
+      return s;
+    },
+    decode: (s) => {
+      const raw = String(s ?? '');
+      if (raw.length > MAX_STR) fail(`字符串超过 ${MAX_STR} 字符上限`, 0, 0, prog.sourceName);
+      try { return JSON.parse(raw); } catch { fail('decode 不是合法 JSON', 0, 0, prog.sourceName); }
+    },
+    fixed: (n, d) => (Number(n) || 0).toFixed(Math.max(0, Math.min(20, Math.floor(Number(d) || 0)))),
+    sqrt: (x) => Math.sqrt(Number(x) || 0),
+    pow: (a, b) => Math.pow(Number(a) || 0, Number(b) || 0),
+    rand: () => Math.random(),
+    /* —— 时间 —— */
+    stats: () => stats(),
+    mouseX: () => pointer.x,
+    mouseY: () => pointer.y,
+    dropped: () => dragState.payload,
+    hotkey: (spec, fn) => {
+      /* 应用级快捷键：hotkey("ctrl+s", 处理函数) —— 虚拟机登记，dispose 全部回收 */
+      const name = fnNameOf(fn);
+      const parts = String(spec ?? '').toLowerCase().split('+').map((s) => s.trim()).filter(Boolean);
+      const key = parts[parts.length - 1] || '';
+      const need = {
+        ctrl: parts.includes('ctrl') || parts.includes('control'),
+        alt: parts.includes('alt'),
+        shift: parts.includes('shift'),
+        meta: parts.includes('meta') || parts.includes('cmd') || parts.includes('win'),
+      };
+      if (!key) fail('hotkey 写法：hotkey("ctrl+s", 处理函数)', 0, 0, prog.sourceName);
+      const view = typeof window !== 'undefined' ? window : null;
+      if (!view) return false;
+      const h = (ev) => {
+        if (!alive) { cleanup(); return; }
+        if (String(ev.key ?? '').toLowerCase() !== key) return;
+        if (!!ev.ctrlKey !== need.ctrl || !!ev.altKey !== need.alt
+            || !!ev.shiftKey !== need.shift || !!ev.metaKey !== need.meta) return;
+        ev.preventDefault();
+        invokeNamed(name, [], 0);
+      };
+      const cleanup = () => view.removeEventListener('keydown', h);
+      view.addEventListener('keydown', h);
+      disposers.add(cleanup);
+      return true;
+    },
+    day: () => {
+      const d = new Date();
+      const p = (x) => String(x).padStart(2, '0');
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    },
+    clock: () => {
+      const d = new Date();
+      const p = (x) => String(x).padStart(2, '0');
+      return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+    },
+    weekday: () => new Date().getDay(),
   };
 
   /* ---- 能力层：按 @need 声明注入浏览器能力（未声明 = 运行期也没有） ---- */
@@ -215,7 +417,27 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
     },
     warn: (msg) => faults.report(strOf(msg)),
   });
+  /* 画板内建占位：runtime 与 DOM 无关；渲染器启动后由 provideBuiltins 覆盖 */
+  for (const bn of ['boardClr', 'boardPen', 'boardLine', 'boardBox', 'boardFill', 'boardDot', 'boardTxt', 'boardX', 'boardY']) {
+    builtins[bn] = () => fail('画板需要先渲染页面（DOM 环境）', 0, 0, prog.sourceName);
+  }
   Object.assign(builtins, capEnv.fns);
+  /* 能力调用审计：每次经虚拟机的浏览器功能调用都计数（stats().caps） */
+  for (const k of Object.keys(capEnv.fns)) {
+    const orig = capEnv.fns[k];
+    builtins[k] = (...a) => {
+      counters.caps++;
+      capAudit[k] = (capAudit[k] || 0) + 1;
+      return orig(...a);
+    };
+  }
+
+  /** 回调引用解析：函数名字符串或 {__fn} 标记 */
+  function fnNameOf(x) {
+    if (typeof x === 'string') return x;
+    if (x && typeof x === 'object' && typeof x.__fn === 'string') return x.__fn;
+    fail('这里需要一个函数名（直接写 fn 名）', 0, 0, prog.sourceName);
+  }
 
   /* ---- 名字解析 ---- */
   function lookup(name, env) {
@@ -248,7 +470,13 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
         const l = evalExpr(e.l, env);
         const r = evalExpr(e.r, env);
         switch (op) {
-          case '+': return l + r;
+          case '+': {
+            const sum = l + r;
+            if (typeof sum === 'string' && sum.length > MAX_STR) {
+              fail(`字符串超过 ${MAX_STR} 字符上限（防 s=s+s 膨胀）`, e.line, 1, prog.sourceName);
+            }
+            return sum;
+          }
           case '-': return l - r;
           case '*': return l * r;
           case '/': return l / r;
@@ -270,6 +498,7 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
         fail(`未知一元运算 ${e.op}`, e.line, 1, prog.sourceName);
       }
       case 'mem': {
+        if (BLOCKED_KEYS.has(e.key)) fail(`禁止访问原型链属性 ${e.key}`, e.line, 1, prog.sourceName);
         const obj = evalExpr(e.obj, env);
         if (obj == null) fail(`读取字段 ${e.key} 失败：值是 ${obj === null ? 'null' : 'undefined'}`, e.line, 1, prog.sourceName);
         return obj[e.key];
@@ -277,13 +506,17 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
       case 'idx': {
         const obj = evalExpr(e.obj, env);
         const i = evalExpr(e.idx, env);
+        if (typeof i === 'string' && BLOCKED_KEYS.has(i)) fail(`禁止访问原型链属性 ${i}`, e.line, 1, prog.sourceName);
         if (obj == null) fail('下标读取失败：值是 null/undefined', e.line, 1, prog.sourceName);
         return obj[i];
       }
       case 'arr': return e.items.map((x) => evalExpr(x, env));
       case 'obj': {
         const o = {};
-        for (const [k, v] of e.pairs) o[k] = evalExpr(v, env);
+        for (const [k, v] of e.pairs) {
+          if (BLOCKED_KEYS.has(k)) fail(`对象字面量禁止写 ${k}（原型链保护）`, e.line, 1, prog.sourceName);
+          o[k] = evalExpr(v, env);
+        }
         return o;
       }
       default:
@@ -322,7 +555,14 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
     const prevBudget = budget;
     budget = MAX_STEPS;
     try {
-      const res = callByName(name, values, null, line || 0);
+      const fnDef = fnTable.get(name);
+      let vals = values;
+      if (fnDef) {
+        const need = fnDef.params.length;
+        vals = values.slice(0, need);
+        while (vals.length < need) vals.push(null);
+      }
+      const res = callByName(name, vals, null, line || 0);
       flush();
       return res;
     } catch (err) {
@@ -374,6 +614,7 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
   /* ---- 语句执行 ---- */
   function execStmts(stmts, env, inFn) {
     for (const s of stmts) {
+      if (env.ctl) return; // break/continue 已触发：向上传播
       step();
       switch (s.k) {
         case 'state':
@@ -404,9 +645,30 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
             if (s.idxName) inner.locals.set(s.idxName, makeCell(`$${s.idxName}`, i, false));
             execStmts(s.body, inner, inFn);
             if (env.ret && env.ret.done) return env.ret.value;
+            if (inner.ctl === 'break') break;
+            if (inner.ctl === 'continue') continue;
           }
           break;
         }
+        case 'while': {
+          let w = 0;
+          for (;;) {
+            step();
+            if (!evalExpr(s.test, env)) break;
+            if (++w > MAX_LOOP) fail(`while 超过 ${MAX_LOOP} 轮`, s.line, 1, prog.sourceName);
+            execStmts(s.body, env, inFn);
+            if (env.ret && env.ret.done) return env.ret.value;
+            if (env.ctl === 'break') { env.ctl = null; break; }
+            if (env.ctl === 'continue') { env.ctl = null; }
+          }
+          break;
+        }
+        case 'break':
+          env.ctl = 'break';
+          return;
+        case 'continue':
+          env.ctl = 'continue';
+          return;
         case 'after':
         case 'every': {
           /* 页面级定时器：受虚拟机登记，dispose 全部清理；连错 5 次熔断 */
@@ -439,7 +701,11 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
               }
               try { flush(); } catch { /* flush 自带熔断 */ }
             }
+            if (s.k === 'after') stop(); // 一次性定时器触发后销账（释放配额）
           };
+          if (timerStops.size >= MAX_TIMERS) {
+            fail(`定时器超过 ${MAX_TIMERS} 个上限`, s.line, 1, prog.sourceName);
+          }
           const id = s.k === 'after' ? setTimeout(run, ms) : setInterval(run, Math.max(1, ms));
           counters.timers++;
           timerStops.add(stop);
@@ -515,6 +781,7 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
   function setPathCopy(root, keys, val, line) {
     if (!keys.length) return val;
     const k = keys[0];
+    if (typeof k === 'string' && BLOCKED_KEYS.has(k)) fail(`禁止写原型链属性 ${k}`, line, 1, prog.sourceName);
     if (root == null || typeof root !== 'object') {
       fail(`赋值路径经过非对象值（${String(root)}）`, line, 1, prog.sourceName);
     }
@@ -567,6 +834,7 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
       elementsCreated: counters.elements,
       faults: faults.count,
       budgetLeft: budget,
+      caps: { ...capAudit }, // 能力调用审计（含被拒绝的尝试）
     };
   }
 
@@ -598,6 +866,10 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
     dispose() {
       alive = false;
       dirty.clear();
+      /* 页面级清理：window 监听 / hotkey 等一律随页面离场回收 */
+      for (const d of [...disposers]) { try { d(); } catch { /* 单个清理失败不扩散 */ } }
+      disposers.clear();
+      pointer.x = 0; pointer.y = 0;
       /* 定时器全部停止：页面离场后绝不留下后台回调 */
       for (const stop of [...timerStops]) stop();
       timerStops.clear();
@@ -610,6 +882,10 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
       cells.clear();
       fnTable.clear();
     },
+    addDisposer(fn) { if (typeof fn === 'function') disposers.add(fn); },
+    pointer,
+    drag: dragState,
+    provideBuiltins(obj) { Object.assign(builtins, obj); },
     inspect() {
       const out = {};
       for (const [k, c] of cells) out[k] = c.value;

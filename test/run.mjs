@@ -1186,6 +1186,551 @@ test('未声明能力的页面，产物不携带能力实现（默认拒绝）',
   assert.ok(!t.js.includes('function save('), '未 @need 不打包 store');
 });
 
+/* ================================================================ 语法大扩容 + 隔离加固 */
+console.log('\n[13] 语法大扩容（v0.4）与虚拟机隔离加固');
+
+test('while 循环 + break / continue', () => {
+  const r = rt(`@mind
+  state sum = 0
+  fn go {
+    let i = 0
+    while i < 100 {
+      i = i + 1
+      if i > 7 { break }
+      if i == 3 { continue }
+      sum = sum + i
+    }
+  }
+@done
+`);
+  r.call('go');
+  assert.equal(r.get('sum'), 25); // 跳过 3、到 8 就 break：1+2+4+5+6+7
+});
+
+test('while 死循环被熔断（10000 轮上限）', () => {
+  const r = rt('@mind\n  fn go {\n    while 1 { }\n  }\n@done\n');
+  assert.throws(() => r.call('go'), /while 超过 10000|步数|超限/);
+});
+
+test('break / continue 只能写在循环里（静态拦截）', () => {
+  assert.throws(() => rt('@mind\n  fn go {\n    break\n  }\n@done\n'), /只能写在 for \/ while/);
+  assert.throws(() => rt('@mind\n  fn go {\n    continue\n  }\n@done\n'), /只能写在 for \/ while/);
+});
+
+test('字符串工具族：split/replace/at/前后缀/includes/repeat/slice/idxOf/first/last/rev', () => {
+  const r = rt(`@mind
+  fn t {
+    return [len(split("a,b,c", ",")), replace("hey", "y", "a"), at("hello", -1), startsWith("kvm", "kv"), endsWith("kvm", "vm"), includes("kvm", "vm"), repeat("ab", 3), slice("hello", 1, 3), idxOf("abc", "b"), first("abc"), last("abc"), rev("abc")]
+  }
+@done
+`);
+  assert.deepEqual(r.call('t'), [3, 'hea', 'o', true, true, true, 'ababab', 'el', 1, 'a', 'c', 'cba']);
+});
+
+test('数组工具族：concat/sum/first/last/rev/slice', () => {
+  const r = rt(`@mind
+  fn t {
+    return [concat([1], [2]), concat("a", "b"), sum([1, 2, 3]), first([9, 8]), last([9, 8]), rev([1, 2]), slice([1, 2, 3, 4], 1, 3)]
+  }
+@done
+`);
+  assert.deepEqual(r.call('t'), [[1, 2], 'ab', 6, 9, 8, [2, 1], [2, 3]]);
+});
+
+test('sortBy：默认升序 / "-" 降序 / 函数键', () => {
+  const r = rt(`@mind
+  fn neg(x) { return 0 - x }
+  fn t {
+    return [sortBy([3, 1, 2]), sortBy([3, 1, 2], "-"), sortBy([3, 1, 2], neg)]
+  }
+@done
+`);
+  assert.deepEqual(r.call('t'), [[1, 2, 3], [3, 2, 1], [3, 2, 1]]);
+});
+
+test('map / filter 高阶函数（参数位直接写函数名）', () => {
+  const r = rt(`@mind
+  fn double(x) { return x * 2 }
+  fn even(x) { return x % 2 == 0 }
+  fn t {
+    let xs = [1, 2, 3, 4]
+    return [map(xs, double), filter(xs, even)]
+  }
+@done
+`);
+  assert.deepEqual(r.call('t'), [[2, 4, 6, 8], [2, 4]]);
+});
+
+test('数学 / 类型 / 编码：clamp/type/fixed/sqrt/pow/encode/decode', () => {
+  const r = rt(`@mind
+  fn t {
+    return [clamp(15, 0, 10), clamp(-1, 0, 10), type([1]), type("a"), type(1), type(true), type(null), fixed(3.14159, 2), sqrt(9), pow(2, 10), encode({a: 1})]
+  }
+  fn back {
+    return decode(encode({a: 1})).a
+  }
+@done
+`);
+  const out = r.call('t');
+  assert.deepEqual(out.slice(0, 7), [10, 0, 'arr', 'str', 'num', 'bool', 'null']);
+  assert.equal(out[7], '3.14');
+  assert.equal(out[8], 3);
+  assert.equal(out[9], 1024);
+  assert.equal(out[10], '{"a":1}');
+  assert.equal(r.call('back'), 1);
+});
+
+test('时间族：day/clock/weekday（当前时间，零参数）', () => {
+  const r = rt(`@mind
+  fn t {
+    return [day(), clock(), weekday()]
+  }
+@done
+`);
+  const [d, c, w] = r.call('t');
+  assert.match(d, /^\d{4}-\d{2}-\d{2}$/);
+  assert.match(c, /^\d{2}:\d{2}:\d{2}$/);
+  assert.ok(Number.isInteger(w) && w >= 0 && w <= 6, `weekday 应是 0-6，实际 ${w}`);
+});
+
+test('隔离：字符串拼接封顶（s = s + s 冲不破 100 万字符）', () => {
+  const r = rt(`@mind
+  fn go {
+    let s = "x"
+    let i = 0
+    while i < 40 {
+      s = s + s
+      i = i + 1
+    }
+  }
+@done
+`);
+  assert.throws(() => r.call('go'), /字符串超过 1000000 字符上限/);
+});
+
+test('隔离：repeat 次数封顶（最多 10 万次）', () => {
+  const r = rt('@mind\n  fn t {\n    return len(repeat("x", 2000000))\n  }\n@done\n');
+  assert.equal(r.call('t'), 100000);
+});
+
+test('隔离：stats().caps 能力审计（每次浏览器功能调用都记账）', () => {
+  const mem = new Map();
+  const old = globalThis.localStorage;
+  globalThis.localStorage = {
+    get length() { return mem.size; },
+    key: (i) => [...mem.keys()][i] ?? null,
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: (k) => { mem.delete(k); },
+  };
+  try {
+    const r = rt(`@need store
+@mind
+  fn go { save("a", 1) }
+  fn t { return stats().caps }
+@done
+`);
+    r.call('go');
+    const caps = r.call('t');
+    assert.ok(caps.save >= 1, `save 应被记账，实际 ${JSON.stringify(caps)}`);
+  } finally {
+    if (old === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = old;
+  }
+});
+
+test('导出通道：别名 / 布尔 / new / vid 属性翻译', () => {
+  const t = translate(`@page t
+@body
+  box tip="提示" "x"
+  area lines="3"
+  btn off=1 "禁"
+  field lock=1
+  link href="https://example.com" new=1 "开"
+  vid src="v.mp4" auto=1 mute=1
+@done
+`, { sourceName: 't.kvm' });
+  assert.ok(t.html.includes('title="提示"'), 'tip → title');
+  assert.ok(t.html.includes('rows="3"'), 'lines → rows');
+  assert.ok(t.html.includes('disabled'), 'off → disabled');
+  assert.ok(t.html.includes('readonly'), 'lock → readonly');
+  assert.ok(t.html.includes('target="_blank"'), 'new → target');
+  assert.ok(t.html.includes('rel="noopener"'), 'new → rel=noopener');
+  assert.ok(t.html.includes('autoplay'), 'auto → autoplay');
+  assert.ok(t.html.includes('muted'), 'mute → muted');
+});
+
+test('导出通道：新标签 grid/table/trow/tcell/vid + head=1 → th', () => {
+  const t = translate(`@page t
+@body
+  table
+    trow
+      tcell head=1 "名"
+      tcell "值"
+  grid
+    box "a"
+  vid src="v.mp4"
+@done
+`, { sourceName: 't.kvm' });
+  assert.ok(t.html.includes('<table'), 'table');
+  assert.ok(t.html.includes('<th'), 'head=1 → th');
+  assert.ok(t.html.includes('<td'), 'tcell → td');
+  assert.ok(t.html.includes('kvm-grid'), 'grid');
+  assert.ok(t.html.includes('<video'), 'vid → video');
+});
+
+test('导出通道：on:dbl / on:long / on:over / on:out + while 进产物', () => {
+  const t = translate(`@page t
+@body
+  box on:dbl=go on:long=go on:over=go on:out=go "x"
+@done
+@mind
+  fn go {
+    let i = 0
+    while i < 10 {
+      i = i + 1
+      if i > 5 { break }
+    }
+  }
+@done
+`, { sourceName: 't.kvm' });
+  assert.ok(t.js.includes('"dbl"'), 'on:dbl 绑定');
+  assert.ok(t.js.includes('"long"'), 'on:long 绑定');
+  assert.ok(t.js.includes('"over"'), 'on:over 绑定');
+  assert.ok(t.js.includes('"out"'), 'on:out 绑定');
+  assert.ok(t.js.includes("dbl: 'dblclick'"), 'ON 映射 dbl → dblclick');
+  assert.ok(t.js.includes("over: 'pointerover'"), 'ON 映射 over → pointerover');
+  assert.ok(t.js.includes("ev === 'long'"), 'ON 合成长按');
+  assert.ok(t.js.includes('while ('), 'while 导出');
+  assert.ok(t.js.includes('10000'), 'while 轮次护栏');
+  assert.ok(t.js.includes('break;'), 'break 导出');
+});
+
+test('导出通道：map 高阶调用可翻译（F.fn 闭包）', () => {
+  const t = translate(`@page t
+@body
+  btn on:tap=go "x"
+@done
+@mind
+  fn double(x) { return x * 2 }
+  fn go {
+    let ys = map([1, 2], double)
+  }
+@done
+`, { sourceName: 't.kvm' });
+  assert.ok(t.js.includes('F.double.apply'), 'map 的函数参数编译成闭包');
+});
+
+test('@skin：pos 定位 / hover 修饰 / blur / trans', () => {
+  const p = parse(`@skin
+  box pos=1 top=10 left=20
+  hover box flow=col
+  box blur=4
+  box trans=0.3
+@done
+`, 'a.kvm');
+  assert.ok(p.css.includes('position:absolute'), 'pos=1 → absolute');
+  assert.ok(p.css.includes('top:10px'), 'top 带 px');
+  assert.ok(p.css.includes(':hover'), 'hover 修饰选择器');
+  assert.ok(p.css.includes('filter:blur(4px)'), 'blur 特殊编译');
+  assert.ok(p.css.includes('transition:all 0.3'), 'trans 特殊编译');
+});
+
+/* ================================================================ v0.5：原生级表达力 + 兜底加固 */
+console.log('\n[14] v0.5：原生能做的都能做 + 写烂了也兜底');
+
+test('原型链保护（静态）：constructor/__proto__/prototype 四路拦截', () => {
+  assert.throws(() => parse('@mind\n  fn f { return {}.constructor }\n@done\n', 't.kvm'), /禁止访问原型链属性/);
+  assert.throws(() => parse('@mind\n  state o = {}\n  fn f { return o["__proto__"] }\n@done\n', 't.kvm'), /禁止访问原型链属性/);
+  assert.throws(() => parse('@mind\n  fn f { let x = {__proto__: 1} }\n@done\n', 't.kvm'), /对象字面量禁止写/);
+  assert.throws(() => parse('@mind\n  state o = {}\n  fn f { o.constructor = 1 }\n@done\n', 't.kvm'), /禁止写原型链属性/);
+  // 正常字段完全不受影响
+  const r = rt('@mind\n  state d = {name: "甲", score: 9}\n  fn f { return d.name + str(d.score) }\n@done\n');
+  assert.equal(r.call('f'), '甲9');
+});
+
+test('原型链保护（动态）：运行期下标访问被拦', () => {
+  const r = rt('@mind\n  state o = {}\n  fn f(k) { return o[k] }\n@done\n');
+  assert.throws(() => r.call('f', 'constructor'), /禁止访问原型链属性/);
+  assert.throws(() => r.call('f', '__proto__'), /禁止访问原型链属性/);
+});
+
+test('产物转义：页面字符串里的 </style> / </script> 破不了文档', () => {
+  const t = translate('@page t\n@body\n  box "hi"\n@done\n', { sourceName: 't.kvm' });
+  t.css += '/* </style><script>alert(1)</script> */';
+  t.js += '// "</script><!--x-->"';
+  const html = assemble(t, { title: 'x' });
+  assert.ok(!html.includes('</style><script>'), 'style 未被提前闭合');
+  assert.ok(html.includes('<\\/style'), 'css 已转义');
+  assert.ok(!html.includes('</script><!--'), 'script 未被提前闭合');
+  assert.ok(html.includes('<\\/script'), 'js 已转义');
+});
+
+test('事件词表 v0.5：scroll/right/resize/key/move/drag/drop 全部可解析', () => {
+  const p = parse(`@page t
+@body
+  box on:scroll=go "滚"
+  box on:right=go "右键"
+  box on:resize=go "窗口"
+  box on:key=go key="Escape" "_esc"
+  board id="cv" w="300" h="200" on:move=draw
+  box drag="payload" on:drag=go "拖"
+  box on:drop=go "放"
+  aud src="a.mp3" auto=1 loop=1
+@done
+@mind
+  fn go { }
+  fn draw { }
+@done
+`, 't.kvm');
+  assert.equal(p.body.children.length, 8);
+});
+
+test('on:key 必须配 key="按键名"（静态校验）', () => {
+  assert.throws(() => parse('@page t\n@body\n  box on:key=go "x"\n@done\n', 't.kvm'), /on:key 需要配 key=/);
+  assert.throws(() => parse('@page t\n@body\n  box on:key=go key="{{ k }}" "x"\n@done\n', 't.kvm'), /key= 只接受静态值/);
+});
+
+test('hotkey / mouseX / mouseY / dropped 内建（页面可调，虚拟机登记）', () => {
+  const r = rt(`@mind
+  state log = ""
+  fn save { log = log + "S" }
+  fn go {
+    hotkey("ctrl+s", save)
+    log = log + str(mouseX()) + "/" + str(mouseY()) + "/" + dropped()
+  }
+@done
+`);
+  r.call('go');
+  assert.equal(r.get('log'), '0/0/');
+});
+
+test('@skin v0.5：anim/dur/ease 动画 + wide/narrow 响应式', () => {
+  const p = parse(`@skin
+  box anim=spin dur=2s ease=linear
+  wide box flow=row
+  narrow col flow=col
+  hover wide box bg=red
+@done
+`, 'a.kvm');
+  assert.ok(p.css.includes('animation-name:kvm-spin'), 'anim 预设');
+  assert.ok(p.css.includes('animation-duration:2s'), 'dur');
+  assert.ok(p.css.includes('animation-timing-function:linear'), 'ease');
+  assert.ok(p.css.includes('@media (min-width: 768px)'), 'wide 媒体查询');
+  assert.ok(p.css.includes('@media (max-width: 767px)'), 'narrow 媒体查询');
+  assert.ok(p.css.includes(':hover'), 'hover 可叠加');
+  assert.ok(p.css.includes('@keyframes kvm-spin'), '内核自带 keyframes');
+  assert.throws(() => parse('@skin\n  box anim=fly\n@done\n', 'a.kvm'), /anim 只接受预设/);
+});
+
+test('画板运行期：boardPen/boardFill/boardClr 走虚拟机通道（拿不到裸 ctx）', () => {
+  const doc = makeDoc();
+  const ops = [];
+  const ctxMock = {
+    fillStyle: '', strokeStyle: '', lineWidth: 0, font: '',
+    clearRect: (...a) => ops.push(['clearRect', ...a]),
+    fillRect: (...a) => ops.push(['fillRect', ...a]),
+    strokeRect: (...a) => ops.push(['strokeRect', ...a]),
+    beginPath: () => ops.push(['beginPath']),
+    moveTo: (...a) => ops.push(['moveTo', ...a]),
+    lineTo: (...a) => ops.push(['lineTo', ...a]),
+    stroke: () => ops.push(['stroke']),
+    arc: (...a) => ops.push(['arc', ...a]),
+    fill: () => ops.push(['fill']),
+    fillText: (...a) => ops.push(['fillText', ...a]),
+  };
+  const cv = {
+    width: 300, height: 150,
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    getContext: () => ctxMock,
+  };
+  doc.getElementById = (id) => (String(id) === 'cv' ? cv : null);
+  const root = doc.createElement('div');
+  const src = `@page t
+@body
+  board id="cv" w="300" h="150"
+  btn on:tap=draw "画"
+@done
+@mind
+  fn draw {
+    boardPen("cv", "red", 3)
+    boardFill("cv", 1, 2, 30, 40)
+    boardBox("cv", 5, 6, 7, 8)
+    boardClr("cv")
+  }
+@done
+`;
+  mount(src, root, { document: doc, sourceName: 't.kvm', hooks });
+  findTags(root, 'button')[0].fire('click');
+  const fill = ops.find((o) => o[0] === 'fillRect');
+  assert.ok(fill, 'fillRect 被调用');
+  assert.deepEqual(fill.slice(1), [1, 2, 30, 40]);
+  assert.equal(ctxMock.fillStyle, 'red', 'boardPen 生效');
+  const box = ops.find((o) => o[0] === 'strokeRect');
+  assert.ok(box && box[1] === 5 && box[2] === 6, 'boardBox 描边');
+  assert.equal(ctxMock.lineWidth, 3, 'boardBox 用笔宽');
+  assert.ok(ops.some((o) => o[0] === 'clearRect'), 'boardClr 生效');
+});
+
+test('画板占位：无 DOM 环境受控报错（页面不裸崩）', () => {
+  const r = rt('@mind\n  fn go { boardClr("nope") }\n@done\n');
+  assert.throws(() => r.call('go'), /画板需要先渲染页面|找不到画板/);
+});
+
+test('导出通道 v0.5：hotkey/board*/dropped/mouseX/__idx/元素计数全进产物', () => {
+  const t = translate(`@page t
+@body
+  board id="cv" w="100" h="80"
+  box drag="x" on:drop=go on:right=go "放"
+@done
+@mind
+  fn go {
+    let p = dropped()
+    hotkey("ctrl+s", go)
+  }
+@done
+`, { sourceName: 't.kvm' });
+  for (const s of [
+    'function hotkey(', 'function boardClr(', 'function boardDot(', 'function boardTxt(',
+    'function dropped(', 'function mouseX(', 'function __idx(',
+    '元素超过 20000', 'draggable', '__drag.payload', "'contextmenu'",
+    'F.go.apply(null, arguments)',
+  ]) assert.ok(t.js.includes(s), `产物缺少 ${s}`);
+  assert.ok(t.html.includes('<canvas'), 'board → canvas');
+  assert.ok(t.html.includes('width="100"'), 'w → width 属性');
+});
+
+test('导出通道：aud 标签 + loop 属性', () => {
+  const t = translate('@page t\n@body\n  aud src="a.mp3" auto=1 mute=1 loop=1\n@done\n', { sourceName: 't.kvm' });
+  assert.ok(t.html.includes('<audio'), 'aud → audio');
+  assert.ok(t.html.includes('autoplay') && t.html.includes('muted'), 'auto/mute 别名');
+  assert.ok(t.html.includes('loop'), 'loop 属性');
+});
+
+
+/* ===== 15. 安全与兜底回归（全仓审计修复） ===== */
+console.log('\n== 15. 安全回归 ==');
+const mkrt = (src) => createRuntime(parse(src, 't.kvm'), { log() {}, toast() {}, title() {}, goto() {} });
+
+test('样式值注入被拒（;{} 与换行）', () => {
+  assert.throws(
+    () => translate('@page t\n@skin\n box shadow="x } body{display:none} .y{a:b"\n@done\n', { sourceName: 't.kvm' }),
+    /样式值含非法字符/,
+  );
+});
+
+test('敌意 sourceName：产物 JS 仍可解析（引号/换行/</script）', () => {
+  for (const name of ["e'.kvm", 'a\nb.kvm', 'x</script>.kvm', 'p\\q.kvm']) {
+    const t2 = translate('@page t\n@body\n  txt hi\n@done\n', { sourceName: name });
+    new Function(t2.js); // 语法错会直接抛
+  }
+});
+
+test('range 预检查：先拒后分配（不等 400MB）', () => {
+  const r = mkrt('@mind\n  fn f { return len(range(0, 50000000)) }\n@done\n');
+  assert.throws(() => r.call('f'), /range 超过 10000 项/);
+});
+
+test('join 超过 1000000 字符上限被拒', () => {
+  const r = mkrt(`@mind
+  fn f {
+    let xs = []
+    let i = 0
+    while i < 300 {
+      xs = push(xs, repeat("y", 1000000))
+      i = i + 1
+    }
+    return len(join(xs, ""))
+  }
+@done
+`);
+  assert.throws(() => r.call('f'), /字符串超过 1000000 字符上限/);
+});
+
+test('str(数组) 超过 1000000 字符上限被拒', () => {
+  const r = mkrt(`@mind
+  fn f {
+    let xs = []
+    let i = 0
+    while i < 300 {
+      xs = push(xs, repeat("y", 1000000))
+      i = i + 1
+    }
+    return len(str(xs))
+  }
+@done
+`);
+  assert.throws(() => r.call('f'), /字符串超过 1000000 字符上限/);
+});
+
+test('split 结果超过 100000 项上限被拒', () => {
+  const r = mkrt(`@mind
+  fn f {
+    let s = "x"
+    let i = 0
+    while i < 20 {
+      s = s + s
+      i = i + 1
+    }
+    return len(split(s, ""))
+  }
+@done
+`);
+  assert.throws(() => r.call('f'), /数组超过 100000 项上限|字符串超过/);
+});
+
+test('结构嵌套过深 → KvmError（不是 RangeError）', () => {
+  const deep = '@page t\n@body\n' + '  div\n'.repeat(600) + '@done\n';
+  try {
+    parse(deep, 't.kvm');
+    assert.fail('应当拒绝');
+  } catch (e) {
+    assert.ok(e.kvm === true, '必须是 KvmError：' + (e.msg || e.message));
+    assert.ok(!/Maximum call stack/.test(e.message), '不能是栈溢出');
+  }
+});
+
+test('mind 块嵌套过深 → KvmError', () => {
+  const deep = '@mind\n' + '  if true {\n'.repeat(400) + '  }\n'.repeat(400) + '@done\n';
+  try {
+    parse(deep, 't.kvm');
+    assert.fail('应当拒绝');
+  } catch (e) {
+    assert.ok(e.kvm === true, '必须是 KvmError：' + (e.msg || e.message));
+  }
+});
+
+test('导出产物模板：正则转义不再被反引号吃掉', () => {
+  const t2 = translate('@page t\n@body\n  txt hi\n@done\n', { sourceName: 't.kvm' });
+  assert.ok(!/replace\(\/\[[\r\n]/.test(t2.js), '字符类里不能有真换行');
+  assert.ok(t2.js.includes('data:image\\/'), 'data 正则需保留 \\/ 转义');
+});
+
+await testAsync('http 响应体 >2MB 被拒', async () => {
+  const big = 'x'.repeat(3 * 1024 * 1024);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = () => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(big) });
+  try {
+    const logs = [];
+    const rt = createRuntime(parse(`@need net
+@mind
+  fn bad(m) {
+    log("BAD:" + m)
+  }
+  fn go {
+    httpGet("https://example.com/a", "ok", "bad")
+    return 1
+  }
+@done
+`, 't.kvm'), { log: (m) => logs.push(String(m)), toast() {}, title() {}, goto() {} });
+    rt.call('go');
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(logs.some((l) => l.includes('响应超过 2MB 上限')), '收到：' + logs.join('|'));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 /* ================================================================ 汇总 */
 console.log(`\n========================================`);
 console.log(`通过 ${passed} · 失败 ${failed} · 合计 ${passed + failed}`);

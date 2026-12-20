@@ -1,4 +1,4 @@
-# KVM_LC 语言规范 v0.2
+# KVM_LC 语言规范 v0.5
 
 本文件描述 KVM_LC 内核（`kvm.js` 门面 + `kvm/` 分层模块）当前实现的可执行语义。
 关键字区分大小写；标识符为 Unicode 字母开头（**支持中文**：`状态`、`分享好` 都可作名字）；
@@ -117,6 +117,21 @@ section= ("@skin" | "@body" | "@mind"), 行*, "@done" ;
 | `round` | border-radius | px | `rotate` | transform | `rotate(Ndeg)` |
 | `border` | border | 数字→`Npx solid currentColor` | `font` | font-family | — |
 | `shadow` | box-shadow | — | `deco` | text-decoration | — |
+| `pos` | position | `1`/`abs`→absolute、`rel`/`fixed`/`sticky`/`static` | `top`/`left`/`right`/`bottom` | top/left/right/bottom | px |
+| `blur` | filter | 数字→`blur(Npx)` | `trans` | transition | `all <值>`（`none` 原样） |
+| `aspect` | aspect-ratio | — | `fit` | object-fit | — |
+| `sel` | user-select | — | `cols` | grid-template-columns | 数字→`repeat(N, minmax(0,1fr))` |
+| `bgimg` | background-image | 只许 http/https/data:image（消毒后 `url("…")`） | | | |
+
+| `anim` | animation-name | 预设：`fadein slidein slideup pulse bounce spin shake pop zoom`（→ `kvm-名`，keyframes 内核自带） |
+| `dur` / `delay` | animation-duration / -delay | 纯数字=毫秒，或带 `ms`/`s` |
+| `ease` | animation-timing-function | — |
+
+**修饰词写在选择器最前**（自有写法，可叠加）：
+
+- `hover` / `focus` / `active` → `:hover` / `:focus` / `:active` 后缀，如 `hover box flow=col`；
+- `wide` → `@media (min-width: 768px)`，`narrow` → `@media (max-width: 767px)`，
+  如 `wide col flow=row`、`hover wide box bg=red`。
 
 内核默认样式（`.kvm-row` 弹性横排等）先于页面 @skin 注入，页面可覆盖。
 
@@ -149,6 +164,10 @@ for      = "for", 名字, [ "," 名字 ], "in", 表达式, 子行* ;
 | `txt` | `span.kvm-txt` | 行内文本 | `link` | `a` | 链接 |
 | `title` | `h1..h6` | `lvl=1..6` 定级 | `list` | `ul` | 列表 |
 | `btn` | `button[type=button]` | 按钮 | `item` | `li` | 列表项 |
+| `grid` | `div.kvm-grid` | 网格容器（配 `cols=N`） | `table` | `table` | 表格 |
+| `trow` | `tr` | 表格行 | `tcell` | `td` | 单元格（`head=1`→`th`） |
+| `vid` | `video` | 视频（`src` `auto` `mute`） | `aud` | `audio` | 音频（`auto` `mute` `loop`） |
+| `board` | `canvas` | 画板（`w`/`h` 像素尺寸；配 `board*` 内建） | | | |
 
 ### 4.2 属性
 
@@ -157,15 +176,36 @@ for      = "for", 名字, [ "," 名字 ], "in", 表达式, 子行* ;
 | `id=x` `cls="a b"` | 原生 id / class（cls 支持 `{{ }}` 动态拼接） |
 | `src=… href=… alt=…` | 原生属性 |
 | `hint="…"` | → `placeholder` |
-| `type=text` | field 的类型：text/password/number/email/search |
+| `type=text` | field 的类型：text/password/number/email/search/date/time/color/range/tel/url/month/week/datetime-local |
 | `lvl=1..6` | title 级别（编译期换标签，不写进属性） |
 | `bind=状态名` | 双向绑定（field/area→`value`，check→`checked`） |
 | `show=表达式` | 真假切换 `display:none` |
 | `on:tap=inc` | 事件：值是调用式，`inc` 等价 `inc()` |
 | `on:tap=add(2)` | 带参调用；参数在当前作用域求值 |
+| `tip="…"` | → `title`（悬停提示） |
+| `lines=N` | → `rows`（area 行数） |
+| `off=1` | → `disabled`（0/缺省 = 移除） |
+| `lock=1` | → `readonly` |
+| `min=… max=… step=…` | 数字输入约束 |
+| `new=1` | 链接新窗口打开：自动 `target=_blank` + `rel=noopener`（页面拿不到原窗句柄） |
+| `auto=1 mute=1` | vid：→ `autoplay` / `muted` |
+| `head=1` | tcell 表头：编译为 `th`（仅静态值） |
+| `drag=表达式` | 拖动载荷（dragstart 时求值；元素自动 `draggable`） |
+| `w=N h=N` | 元素像素尺寸属性（board/vid 常用 → `width`/`height`） |
+| `loop=1` | aud/vid 循环播放 |
+| `key="…"` | 配 `on:key` 的按键过滤（静态值，如 `key="Escape"`、`key="s"`） |
+
+布尔属性（`off`/`lock` 等）真值写入空串、假值移除；别名在编译期与运行期同表生效。
 
 事件词表：`tap`(click) `type`(input) `change` `enter`(keydown 过滤 Enter)
-`focus` `blur`。
+`focus` `blur` `dbl`(dblclick) `over`(pointerover) `out`(pointerout)
+`long`（长按 500ms 合成） `move`(pointermove，画板连续绘制) `scroll`(元素滚动)
+`right`(contextmenu，自动接管右键菜单) `resize`(窗口尺寸，挂 window 随页面回收)
+`key`(keydown + `key=` 过滤) `drag`(dragstart，配 `drag=` 载荷)
+`drop`(放置：自动允许 drop、记录载荷，`dropped()` 取)。
+
+拖放配套：`on:drop` 的元素会把 `dragover` 自动 `preventDefault`；同元素若有
+`on:over`/`on:out`，会在拖拽悬停/离开时触发（拖拽期的悬停反馈）。
 
 ## 5. @mind —— 逻辑段
 
@@ -177,6 +217,8 @@ stmt = "state", 名, "=", 表达式, 换行            // 仅顶层
      | "fn", 名, ["(" 参数, … ")"], 块
      | "if", 表达式, 块, ["else", ("if"… | 块)]
      | "for", 名, ["," 名], "in", 表达式, 块
+     | "while", 表达式, 块                       // 条件循环（10 000 轮熔断）
+     | "break" | "continue"                     // 只允许出现在 for / while 里
      | "after", 表达式, 块                       // 一次性定时器（毫秒）
      | "every", 表达式, 块                       // 节拍定时器（毫秒）
      | "return", [表达式], 换行
@@ -184,7 +226,8 @@ stmt = "state", 名, "=", 表达式, 换行            // 仅顶层
      | 表达式, 换行 ;
 ```
 
-`else` 允许换行后出现。`state`/`fn` 不能嵌套；`return`/`let` 只在函数语境。
+`else` 允许换行后出现。`state`/`fn` 不能嵌套；`return`/`let` 只在函数语境；
+`break`/`continue` 写在循环外在**编译期**报错。
 `after`/`every` 由虚拟机登记（`dispose` 全部清理），块内执行受错误边界保护，
 连续 5 次出错熔断停止。
 
@@ -200,7 +243,8 @@ or  <  and  <  not  <  (is isnt == != < <= > >=)  <  (+ -)  <  (* / %)  <  一�
   同 `Object.is`，无隐式类型转换）。
 - 原子：数字、字符串（`"…"` `'…'`，支持 `\n \t \\ \" \u{…}`）、`true/false/null`、
   名字、`(...)`、数组 `[a, b]`、对象 `{ k: v }`。
-- 后缀：`a.b` 字段、`a[i]` 下标、`f(x)` 调用。**只能按名字调用**（函数不可当值）。
+- 后缀：`a.b` 字段、`a[i]` 下标、`f(x)` 调用。**只能按名字调用**（函数不可当值）；
+  唯二例外：能力回调参数与高阶内建 `map/filter/sortBy` 的参数位可直接写 `fn` 名。
 - 只允许调用：`fn`、内建函数；对象原型方法不可达（无宿主逃逸面）。
 - `+` 对字符串是拼接（任一侧为串），其余算术按 JS 数值语义。
 
@@ -217,9 +261,38 @@ log(…)  len(x)  str(v)  num(v)  upper(s)  lower(s)  trim(s)  join(a, sep)
 push(a, x) → 新数组   remove(a, i) → 新数组   has(o, k)  keys(o)  values(o)
 now()  min(…)  max(…)  abs  floor  ceil  round  range(a, b)
 title(s)  toast(s)  goto(page)
+
+// v0.4 字符串
+split(s, sep)  replace(s, from, to)  at(s, i)  startsWith(s, p)  endsWith(s, p)
+includes(a, k)  repeat(s, n)  slice(a, from, to)  concat(a, b)  idxOf(a, x)
+first(a)  last(a)  rev(a)
+// v0.4 数组与算法
+sum(a)  sortBy(a) / sortBy(a, "字段") / sortBy(a, "-字段") / sortBy(a, fn)
+map(a, fn)  filter(a, fn)          // 参数位直接写 fn 名
+// v0.4 数学 / 类型 / 编码 / 时间
+clamp(x, lo, hi)  sqrt(x)  pow(x, y)  rand()  fixed(x, n)
+type(v) → null/arr/num/str/bool/obj
+encode(v) / decode(s)              // JSON 互转（存取复杂值）
+day()  clock()  weekday()          // 当前日期 / 时间 / 星期数(0-6)，零参数
+// v0.4 隔离审计
+stats() → { states, effectsAlive, …, caps: { 每个能力函数的调用次数 } }
+
+// v0.5 交互（虚拟机登记，页面 dispose 全回收）
+hotkey("ctrl+s", fn)   // 应用级快捷键（ctrl/alt/shift/meta + 主键）
+mouseX()  mouseY()      // 最近一次指针坐标（window 相对）
+dropped()               // 最近一次 on:drop 收到的载荷（字符串）
+
+// v0.5 画板（board 标签的绘图通道；页面拿不到裸 2d ctx）
+boardClr(id)            // 清空
+boardPen(id, color, w)  // 设笔（默认 #16213e / 2px）
+boardLine(id, x1,y1,x2,y2)   boardBox(id, x,y,w,h)
+boardFill(id, x,y,w,h)       boardDot(id, x,y,r)
+boardTxt(id, x,y, text)      // 字号 = 笔宽×6
+boardX(id)  boardY(id)       // 指针相对画板左上角坐标（绘制交互用）
 ```
 
 `push/remove` **返回新数组不改原数组**（配合 copy-on-write 反应式模型）。
+`map/filter` 对字符串按字符序列处理；`repeat` 次数封顶 10 万、结果封顶 100 万字符。
 
 ## 6. 反应式模型
 
@@ -242,6 +315,13 @@ title(s)  toast(s)  goto(page)
 | 函数调用深度 | 100 | `KvmError 调用层数超过 100` |
 | 表达式嵌套深度 | 100 | `KvmError 表达式嵌套过深` |
 | 一次 flush 自我触发轮数 | 500（熔断） | 回收源头效果、清空队列，页面继续 |
+| `while` 轮数 | 10 000 | `KvmError while 超过 10000 轮` |
+| 字符串长度（`+` 拼接 / concat / encode） | 1 000 000 字符 | `KvmError 字符串超过上限`（防 `s = s + s` 撑爆内存） |
+| 数组长度（push / concat） | 100 000 项 | `KvmError 数组超过上限` |
+| 页面定时器（after/every 同时在册） | 1 000 个 | `KvmError 定时器超过上限`（after 触发后自动销账） |
+| DOM 元素总量 | 20 000 个 | `KvmError 页面元素超过上限`（运行期与导出通道都计数） |
+| 并发网络请求 | 32 路 + 15 秒超时 | 超限/超时走受控回调，悬挂请求被 AbortController 中止 |
+| 原型链键 | `__proto__` `constructor` `prototype` | 读/写/字面量/赋值路径四路拦截（编译期 + 运行期 + 导出通道） |
 
 ### 7.2 故障内核（写得烂也兜底）
 
@@ -257,6 +337,7 @@ title(s)  toast(s)  goto(page)
 | 更新风暴熔断 | 一次 flush | 500 轮 | 清空脏队列并回收源头效果 |
 | 效果配额 | 页面全部效果 | `maxEffects` 默认 100 000（80% 预警） | 超限抛受控错误 → 错误页 |
 | 泄漏清扫 | 孤儿效果/作用域 | `sweep()` 与 boot 每 30 s | 回收订阅残余，`stats()` 可查账 |
+| 能力审计 | 每次经虚拟机的浏览器功能调用 | — | `stats().caps` 按函数记账（含被拒绝的尝试），页面可自查 |
 
 ### 7.3 URL 消毒（防注入）
 
@@ -264,6 +345,9 @@ title(s)  toast(s)  goto(page)
 `src` = http/https + `data:image/*`。判定前先剥掉空白与控制字符——浏览器解析 URL
 会忽略 `\t\r\n`，直接判原文会被 `java\nscript:` 绕过，本层已覆盖该绕过面。
 静态字面量在编译期拒绝；`{{ }}` 动态地址在渲染期消毒（危险协议置空）。
+
+**产物转义**：单文件产物组装时，CSS 中的 `</style`、JS 中的 `</script` 与
+`<!--` 一律转义 —— 页面字符串再怎么写也破不了产物文档结构。
 
 `handle.stats()` 返回 `{ states, effectsAlive, effectsTotal, scopes, timers,
 flushes, elementsCreated, domNodes, faults, budgetLeft }`；

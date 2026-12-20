@@ -87,6 +87,9 @@ try {
 `;
 }
 
+const esc = (v) => String(v)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
 function policyPage(status, title, detail) {
   const body = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>${title}</title>
@@ -131,7 +134,7 @@ async function route(pathname) {
     /* 只允许 apps/ 下的纯文件名，拒绝任何路径穿越 */
     const rel = pathname.replace(/^\/+/, '');
     if (!/^apps\/[A-Za-z0-9_-]+\.(kvm|kvs|kvl)$/.test(rel)) {
-      return policyPage(404, '应用地址不合法', `只允许 apps/纯名字.kvm / .kvs / .kvl，收到：<code>${rel}</code>`);
+      return policyPage(404, '应用地址不合法', `只允许 apps/纯名字.kvm / .kvs / .kvl，收到：<code>${esc(rel)}</code>`);
     }
     const file = path.join(ROOT, rel);
     if (!file.startsWith(path.join(ROOT, 'apps'))) return policyPage(400, '路径非法', '路径穿越被拒绝。');
@@ -140,15 +143,15 @@ async function route(pathname) {
       /* text/plain：源码直接打开时只有文本，没有任何执行权 */
       return { status: 200, body: data, type: MIME[ext] || MIME['.kvm'], cache: 'no-cache' };
     } catch {
-      return policyPage(404, '应用不存在', `没有这个文件：<code>${rel}</code>`);
+      return policyPage(404, '应用不存在', `没有这个文件：<code>${esc(rel)}</code>`);
     }
   }
 
   if (ext === '.mjs' || ext === '.md' || ext === '.json') {
-    return policyPage(404, '不对外提供', `站点不提供 <code>${ext}</code> 文件（服务器工具不参与网页运行）。`);
+    return policyPage(404, '不对外提供', `站点不提供 <code>${esc(ext)}</code> 文件（服务器工具不参与网页运行）。`);
   }
 
-  return policyPage(404, '未知地址', `KVM 站点没有这个地址：<code>${pathname}</code>`);
+  return policyPage(404, '未知地址', `KVM 站点没有这个地址：<code>${esc(pathname)}</code>`);
 }
 
 export function createServer() {
@@ -167,11 +170,16 @@ export function createServer() {
     }
     try {
       const r = await route(pathname);
-      const headers = { 'Content-Type': r.type, 'X-Powered-By': 'KVM_LC' };
+      const headers = {
+        'Content-Type': r.type,
+        'X-Powered-By': 'KVM_LC',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      };
       if (r.cache) headers['Cache-Control'] = r.cache;
       res.writeHead(r.status, headers);
       res.end(req.method === 'HEAD' ? undefined : r.body);
-      console.log(`${req.method} ${pathname} -> ${r.status}`);
+      console.log(`${req.method} ${pathname.replace(/[\r\n]/g, ' ')} -> ${r.status}`);
     } catch (err) {
       console.error(err);
       res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
