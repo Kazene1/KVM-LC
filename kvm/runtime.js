@@ -181,12 +181,35 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
   const builtins = {
     log: (...a) => { log(...a); return null; },
     len: (x) => (x == null ? 0 : x.length),
-    str: (v) => strOf(v),
+    str: (v) => {
+      if (Array.isArray(v)) {
+        let est = 0;
+        for (const x of v) {
+          est += (x == null ? 0 : String(x).length) + 1;
+          if (est > MAX_STR) fail(`字符串超过 ${MAX_STR} 字符上限`, 0, 0, prog.sourceName);
+        }
+      }
+      const s = strOf(v);
+      if (s.length > MAX_STR) fail(`字符串超过 ${MAX_STR} 字符上限`, 0, 0, prog.sourceName);
+      return s;
+    },
     num: (v) => { const n = Number(v); return Number.isNaN(n) ? 0 : n; },
     upper: (s) => String(s ?? '').toUpperCase(),
     lower: (s) => String(s ?? '').toLowerCase(),
     trim: (s) => String(s ?? '').trim(),
-    join: (a, sep) => (a || []).map(strOf).join(sep === undefined ? ',' : strOf(sep)),
+    join: (a, sep) => {
+      const xs = Array.isArray(a) ? a : [];
+      const s = sep === undefined ? ',' : strOf(sep);
+      let out = '';
+      for (let i = 0; i < xs.length; i++) {
+        const piece = strOf(xs[i]);
+        if (out.length + piece.length + s.length > MAX_STR) {
+          fail(`字符串超过 ${MAX_STR} 字符上限`, 0, 0, prog.sourceName);
+        }
+        out += (i ? s : '') + piece;
+      }
+      return out;
+    },
     push: (a, x) => {
       if (Array.isArray(a)) {
         if (a.length >= MAX_ARR) fail(`数组超过 ${MAX_ARR} 项上限`, 0, 0, prog.sourceName);
@@ -208,13 +231,22 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
     floor: Math.floor,
     ceil: Math.ceil,
     round: Math.round,
-    range: (a, b) => { const r = []; for (let i = a; i < b; i++) r.push(i); if (r.length > MAX_LOOP) fail('range 超过 10000 项', 0, 0, prog.sourceName); return r; },
+    range: (a, b) => {
+      if (b - a > MAX_LOOP) fail(`range 超过 ${MAX_LOOP} 项`, 0, 0, prog.sourceName); // 先检查再分配
+      const r = [];
+      for (let i = a; i < b; i++) r.push(i);
+      return r;
+    },
     title: (s) => { setTitle(strOf(s)); return null; },
     toast: (s) => { toast(strOf(s)); return null; },
     goto: (p) => { gotoPage(strOf(p)); return null; },
 
     /* —— v0.4 表达力扩容：字符串 —— */
-    split: (s, sep) => String(s ?? '').split(String(sep ?? '')),
+    split: (s, sep) => {
+      const out = String(s ?? '').split(String(sep ?? ''));
+      if (out.length > MAX_ARR) fail(`数组超过 ${MAX_ARR} 项上限`, 0, 0, prog.sourceName);
+      return out;
+    },
     replace: (s, from, to) => {
       const f = String(from ?? '');
       if (f === '') return String(s ?? ''); // 空模式：原样返回

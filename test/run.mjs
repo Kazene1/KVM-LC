@@ -1607,6 +1607,130 @@ test('导出通道：aud 标签 + loop 属性', () => {
   assert.ok(t.html.includes('loop'), 'loop 属性');
 });
 
+
+/* ===== 15. 安全与兜底回归（全仓审计修复） ===== */
+console.log('\n== 15. 安全回归 ==');
+const mkrt = (src) => createRuntime(parse(src, 't.kvm'), { log() {}, toast() {}, title() {}, goto() {} });
+
+test('样式值注入被拒（;{} 与换行）', () => {
+  assert.throws(
+    () => translate('@page t\n@skin\n box shadow="x } body{display:none} .y{a:b"\n@done\n', { sourceName: 't.kvm' }),
+    /样式值含非法字符/,
+  );
+});
+
+test('敌意 sourceName：产物 JS 仍可解析（引号/换行/</script）', () => {
+  for (const name of ["e'.kvm", 'a\nb.kvm', 'x</script>.kvm', 'p\\q.kvm']) {
+    const t2 = translate('@page t\n@body\n  txt hi\n@done\n', { sourceName: name });
+    new Function(t2.js); // 语法错会直接抛
+  }
+});
+
+test('range 预检查：先拒后分配（不等 400MB）', () => {
+  const r = mkrt('@mind\n  fn f { return len(range(0, 50000000)) }\n@done\n');
+  assert.throws(() => r.call('f'), /range 超过 10000 项/);
+});
+
+test('join 超过 1000000 字符上限被拒', () => {
+  const r = mkrt(`@mind
+  fn f {
+    let xs = []
+    let i = 0
+    while i < 300 {
+      xs = push(xs, repeat("y", 1000000))
+      i = i + 1
+    }
+    return len(join(xs, ""))
+  }
+@done
+`);
+  assert.throws(() => r.call('f'), /字符串超过 1000000 字符上限/);
+});
+
+test('str(数组) 超过 1000000 字符上限被拒', () => {
+  const r = mkrt(`@mind
+  fn f {
+    let xs = []
+    let i = 0
+    while i < 300 {
+      xs = push(xs, repeat("y", 1000000))
+      i = i + 1
+    }
+    return len(str(xs))
+  }
+@done
+`);
+  assert.throws(() => r.call('f'), /字符串超过 1000000 字符上限/);
+});
+
+test('split 结果超过 100000 项上限被拒', () => {
+  const r = mkrt(`@mind
+  fn f {
+    let s = "x"
+    let i = 0
+    while i < 20 {
+      s = s + s
+      i = i + 1
+    }
+    return len(split(s, ""))
+  }
+@done
+`);
+  assert.throws(() => r.call('f'), /数组超过 100000 项上限|字符串超过/);
+});
+
+test('结构嵌套过深 → KvmError（不是 RangeError）', () => {
+  const deep = '@page t\n@body\n' + '  div\n'.repeat(600) + '@done\n';
+  try {
+    parse(deep, 't.kvm');
+    assert.fail('应当拒绝');
+  } catch (e) {
+    assert.ok(e.kvm === true, '必须是 KvmError：' + (e.msg || e.message));
+    assert.ok(!/Maximum call stack/.test(e.message), '不能是栈溢出');
+  }
+});
+
+test('mind 块嵌套过深 → KvmError', () => {
+  const deep = '@mind\n' + '  if true {\n'.repeat(400) + '  }\n'.repeat(400) + '@done\n';
+  try {
+    parse(deep, 't.kvm');
+    assert.fail('应当拒绝');
+  } catch (e) {
+    assert.ok(e.kvm === true, '必须是 KvmError：' + (e.msg || e.message));
+  }
+});
+
+test('导出产物模板：正则转义不再被反引号吃掉', () => {
+  const t2 = translate('@page t\n@body\n  txt hi\n@done\n', { sourceName: 't.kvm' });
+  assert.ok(!/replace\(\/\[[\r\n]/.test(t2.js), '字符类里不能有真换行');
+  assert.ok(t2.js.includes('data:image\\/'), 'data 正则需保留 \\/ 转义');
+});
+
+await testAsync('http 响应体 >2MB 被拒', async () => {
+  const big = 'x'.repeat(3 * 1024 * 1024);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = () => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(big) });
+  try {
+    const logs = [];
+    const rt = createRuntime(parse(`@need net
+@mind
+  fn bad(m) {
+    log("BAD:" + m)
+  }
+  fn go {
+    httpGet("https://example.com/a", "ok", "bad")
+    return 1
+  }
+@done
+`, 't.kvm'), { log: (m) => logs.push(String(m)), toast() {}, title() {}, goto() {} });
+    rt.call('go');
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(logs.some((l) => l.includes('响应超过 2MB 上限')), '收到：' + logs.join('|'));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 /* ================================================================ 汇总 */
 console.log(`\n========================================`);
 console.log(`通过 ${passed} · 失败 ${failed} · 合计 ${passed + failed}`);

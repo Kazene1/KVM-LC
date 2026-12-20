@@ -486,13 +486,13 @@ function __timer(interval, ms, fn) {
 function __fnref(n) { return { __fn: n }; }
 function __u(v, kind) {
   v = String(v == null ? '' : v);
-  var probe = v.replace(/[\t\r\n\f\v ]/g, '');
+  var probe = v.replace(/[\\t\\r\\n\\f\\v ]/g, '');
   if (!probe) return '';
   var m = probe.match(/^([A-Za-z][A-Za-z0-9+.-]*):/);
   if (!m) return v;
   var s = m[1].toLowerCase();
   if (kind === 'src') {
-    if (s === 'data') return /^data:image\/(png|jpe?g|gif|webp|avif|svg\+xml);/i.test(probe) ? v : '';
+    if (s === 'data') return /^data:image\\/(png|jpe?g|gif|webp|avif|svg\\+xml);/i.test(probe) ? v : '';
     return (s === 'http' || s === 'https') ? v : '';
   }
   if (s === 'mailto') return v;
@@ -585,12 +585,31 @@ function getPath(root, ks) {
 }
 function log() { console.log.apply(console, arguments); }
 function len(x) { return x == null ? 0 : x.length; }
-function str(v) { return S(v); }
+function str(v) {
+  if (Array.isArray(v)) {
+    var est = 0;
+    for (var i = 0; i < v.length; i++) {
+      est += (v[i] == null ? 0 : String(v[i]).length) + 1;
+      if (est > 1e6) throw new Error('KVM: 字符串超过 1000000 字符上限');
+    }
+  }
+  var s = S(v);
+  if (s.length > 1e6) throw new Error('KVM: 字符串超过 1000000 字符上限');
+  return s;
+}
 function num(v) { var n = Number(v); return isNaN(n) ? 0 : n; }
 function upper(s) { return String(s == null ? '' : s).toUpperCase(); }
 function lower(s) { return String(s == null ? '' : s).toLowerCase(); }
 function trim(s) { return String(s == null ? '' : s).trim(); }
-function join(a, sep) { var xs = a || []; var out = []; for (var i = 0; i < xs.length; i++) out.push(S(xs[i])); return out.join(sep === undefined ? ',' : S(sep)); }
+function join(a, sep) {
+  var xs = a || [], s = sep === undefined ? ',' : S(sep), out = '';
+  for (var i = 0; i < xs.length; i++) {
+    var piece = S(xs[i]);
+    if (out.length + piece.length + s.length > 1e6) throw new Error('KVM: 字符串超过 1000000 字符上限');
+    out += (i ? s : '') + piece;
+  }
+  return out;
+}
 function push(a, x) { if (Array.isArray(a)) return a.concat([x]); return [x]; }
 function remove(a, i) { a = a || []; var r = a.slice(); r.splice(Number(i), 1); return r; }
 function has(o, k) { return o != null && Object.prototype.hasOwnProperty.call(o, k); }
@@ -603,7 +622,12 @@ function abs(x) { return Math.abs(x); }
 function floor(x) { return Math.floor(x); }
 function ceil(x) { return Math.ceil(x); }
 function round(x) { return Math.round(x); }
-function range(a, b) { var r = []; for (var i = a; i < b; i++) r.push(i); return r; }
+function range(a, b) {
+  if (b - a > 10000) throw new Error('KVM: range 超过 10000 项');
+  var r = [];
+  for (var i = a; i < b; i++) r.push(i);
+  return r;
+}
 var __ptr = { x: 0, y: 0 };
 var __drag = { payload: '' };
 function dropped() { return __drag.payload; }
@@ -663,7 +687,13 @@ function hotkey(spec, fn) {
 function title(s) { document.title = S(s); }
 function toast(s) { console.log('[toast] ' + S(s)); }
 function goto(p) { location.hash = '#/' + p; }
-function split(s, sep) { s = s == null ? '' : S(s); sep = sep === undefined ? '' : S(sep); if (sep === '') return s.split(''); return s.split(sep); }
+function split(s, sep) {
+  s = s == null ? '' : S(s);
+  sep = sep === undefined ? '' : S(sep);
+  var out = sep === '' ? s.split('') : s.split(sep);
+  if (out.length > 100000) throw new Error('KVM: 数组超过 100000 项上限');
+  return out;
+}
 function replace(s, a, b) { s = s == null ? '' : S(s); a = S(a); b = S(b); if (a === '') return s; return s.split(a).join(b); }
 function at(s, i) { s = s == null ? '' : S(s); var n = Number(i); if (n < 0) n = s.length + n; return s.charAt(n); }
 function startsWith(s, p) { return String(s == null ? '' : S(s)).indexOf(S(p)) === 0; }
@@ -724,9 +754,15 @@ function stats() { return { caps: {}, timers: 0, elements: 0 }; }
 function genJs(prog) {
   const g = { prog, locals: new Set(), ctr: { n: 0 } };
   const lines = [];
-  lines.push(`// KVM_LC 原生 JS 产物 —— 由 kvm.js 翻译（源：${prog.sourceName || prog.page.name}）`);
+  /* 安全替换：sourceName 可能含引号/换行/</script —— 转义后再进 JS 字符串与注释 */
+  const pageStr = String(prog.sourceName || prog.page.name || 'page')
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/<\//gi, '<\\/');
+  lines.push(`// KVM_LC 原生 JS 产物 —— 由 kvm.js 翻译（源：${pageStr}）`);
   lines.push('(function(root){');
-  lines.push(PRELUDE.replace('__KVM_PAGE__', prog.sourceName || prog.page.name || 'page'));
+  lines.push(PRELUDE.replace('__KVM_PAGE__', () => pageStr));
   if (prog.needs && prog.needs.size) lines.push(CAPS_PRELUDE_SRC);
   lines.push('const G = {};');
 

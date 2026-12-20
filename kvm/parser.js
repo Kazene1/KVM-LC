@@ -324,6 +324,12 @@ function compileSkinProp(name, value, ln, sourceName) {
     if (/^-?\d+(\.\d+)?$/.test(value)) cssValue = `${value}px`;
     /* 带单位的原样通过：width=50%、size=1.5rem 都合法 */
   }
+  /* 注入防护：样式值禁止 ; { } < > 与换行（url() 数据地址放行 ; < >，但 { } 换行仍禁） */
+  const isUrl = cssValue.startsWith('url(');
+  if (/[\r\n]/.test(cssValue) || cssValue.includes('{') || cssValue.includes('}')
+      || (!isUrl && /[;<>]/.test(cssValue))) {
+    fail(`样式值含非法字符（禁止 ; { } < > 与换行）：${JSON.stringify(String(value).slice(0, 40))}`, ln, 1, sourceName);
+  }
   return `${meta.css}:${cssValue}`;
 }
 
@@ -379,7 +385,8 @@ export function parseBody(lines, sourceName = '') {
 }
 
 /** 结构树整体校验（子节点是后挂上去的，所以统一在建树后走一遍）。 */
-function validateBodyTree(node, sourceName) {
+function validateBodyTree(node, sourceName, depth = 0) {
+  if (depth > 500) fail('结构嵌套过深（超过 500 层）', node.line || 1, 1, sourceName);
   if (node.kind === 'el') {
     const meta = TAGS[node.tag];
     if (meta.void && node.children.length) fail(`${node.tag} 是空元素，不能有子节点`, node.line, 1, sourceName);
@@ -391,20 +398,20 @@ function validateBodyTree(node, sourceName) {
       if (!keyAttr) fail('on:key 需要配 key="按键名"（如 key="Escape"、key="s"）', node.line, 1, sourceName);
       if (keyAttr.kind !== 'static') fail('key= 只接受静态值（不能用 {{ }}）', node.line, 1, sourceName);
     }
-    for (const c of node.children) validateBodyTree(c, sourceName);
+    for (const c of node.children) validateBodyTree(c, sourceName, depth + 1);
     return;
   }
   if (node.kind === 'when') {
-    validateBodyTree(node.then, sourceName);
-    if (node.else) validateBodyTree(node.else, sourceName);
+    validateBodyTree(node.then, sourceName, depth + 1);
+    if (node.else) validateBodyTree(node.else, sourceName, depth + 1);
     return;
   }
   if (node.kind === 'for') {
-    validateBodyTree(node.then, sourceName);
+    validateBodyTree(node.then, sourceName, depth + 1);
     return;
   }
   if (node.kind === 'block') {
-    for (const c of node.children) validateBodyTree(c, sourceName);
+    for (const c of node.children) validateBodyTree(c, sourceName, depth + 1);
   }
 }
 

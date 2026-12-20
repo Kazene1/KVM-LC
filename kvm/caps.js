@@ -124,6 +124,10 @@ export function createCapEnv(needs, ctx) {
         .then((r) => r.text().then((t) => {
           if (timer) clearTimeout(timer);
           pending--;
+          if (t.length > 2 * 1024 * 1024) {
+            failCb(bad, '响应超过 2MB 上限');
+            return;
+          }
           done(ok, [t, r.status]);
         }))
         .catch((e) => {
@@ -406,7 +410,13 @@ function __httpdo(u, init, ok, bad) {
   var timer = ctrl ? setTimeout(function () { timedOut = true; ctrl.abort(); }, 15000) : null;
   var fin = function (fn) { if (timer) clearTimeout(timer); __httppending--; fn(); };
   fetch(u, ctrl ? Object.assign({}, init, { signal: ctrl.signal }) : init)
-    .then(function (r) { return r.text().then(function (t) { fin(function () { __capctx.defer(function () { __capctx.call(__fnname(ok), [t, r.status]); }); }); }); })
+    .then(function (r) { return r.text().then(function (t) {
+      if (t.length > 2097152) {
+        fin(function () { __capctx.defer(function () { var n = __fnname(bad); if (n) __capctx.call(n, ['响应超过 2MB 上限']); else __capctx.warn('响应超过 2MB 上限'); }); });
+        return;
+      }
+      fin(function () { __capctx.defer(function () { __capctx.call(__fnname(ok), [t, r.status]); }); });
+    }); })
     .catch(function (e) { fin(function () { var n = __fnname(bad); var msg = timedOut ? '网络请求超时（15 秒已中止）' : String(e && e.message || e); if (n) __capctx.defer(function () { __capctx.call(n, [msg]); }); else __capctx.warn('网络请求失败：' + msg); }); });
   return true;
 }

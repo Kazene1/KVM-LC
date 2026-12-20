@@ -138,6 +138,8 @@ export class MindParser {
 
   block() {
     this.expect('op', '{', "'{'");
+    this.depth = (this.depth || 0) + 1;
+    if (this.depth > 300) fail('语句嵌套过深（超过 300 层）', this.peek().line, this.peek().col, this.src);
     const stmts = [];
     this.skipNls();
     while (!this.at('op', '}')) {
@@ -150,6 +152,7 @@ export class MindParser {
       }
     }
     this.expect('op', '}');
+    this.depth--;
     return stmts;
   }
 
