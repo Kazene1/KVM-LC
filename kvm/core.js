@@ -77,6 +77,7 @@ export const SKIN_PROPS = {
   valign:  { css: 'align-items' },
   justify: { css: 'justify-content' },
   flow:    { css: 'flex-direction', special: 'flow' },
+  wrap:    { css: 'flex-wrap' },
   opacity: { css: 'opacity' },
   z:       { css: 'z-index' },
   cursor:  { css: 'cursor' },
@@ -128,8 +129,29 @@ export function nativeTagOf(node) {
 
 /* ------------------------------------------------------------------ 工具 */
 export function fail(msg, line, col, src) { throw new KvmError(msg, line, col, src); }
-export const isIdentStart = (c) => /[A-Za-z_]/.test(c);
-export const isIdentPart = (c) => /[A-Za-z0-9_]/.test(c);
+export const isIdentStart = (c) => /[\p{L}_]/u.test(c); // 支持中文等 Unicode 标识符
+export const isIdentPart = (c) => /[\p{L}\p{N}_]/u.test(c);
+
+/* ------------------------------------------------------------------ URL 消毒
+ * href/src 只放行白名单协议；先剥掉空白/控制字符再判（浏览器解析 URL 时会
+ * 忽略 \\t\\r\\n 等，直接判原文会被 "java\\nscript:" 绕过）。
+ * ================================================================== */
+export function safeUrl(raw, kind = 'href') {
+  const s = strOf(raw);
+  const probe = s.replace(/[\t\r\n\f\v ]/g, '');
+  if (!probe) return '';
+  const m = probe.match(/^([A-Za-z][A-Za-z0-9+.-]*):/);
+  if (!m) return s; // 相对地址 / #锚点 —— 无协议头，安全
+  const scheme = m[1].toLowerCase();
+  if (kind === 'src') {
+    if (scheme === 'data') {
+      return /^data:image\/(png|jpe?g|gif|webp|avif|svg\+xml);/i.test(probe) ? s : '';
+    }
+    return scheme === 'http' || scheme === 'https' ? s : '';
+  }
+  if (scheme === 'mailto') return s;
+  return scheme === 'http' || scheme === 'https' ? s : '';
+}
 
 export function strOf(v) {
   if (v === null || v === undefined) return '';

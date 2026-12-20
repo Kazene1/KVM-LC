@@ -7,6 +7,7 @@ import {
   EFFECT_FAULT_LIMIT, HANDLER_FAULT_LIMIT, STORM_ROUNDS,
 } from './core.js';
 import { lvalueRoot, lvaluePath } from './mind.js';
+import { createCapEnv } from './caps.js';
 /* ==================================================================
  * 运行时解释器：状态信号 + 依赖收集 + 脏队列 flush + 语句执行
  * 完全 DOM 无关，可在 Node 里直接测试。
@@ -30,7 +31,7 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
   const allEffects = new Set();
   let aliveEffects = 0;
   let warned80 = false;
-  const handlerFaults = new WeakMap(); // 事件 AST → 连续出错次数
+  const handlerFaults = new Map(); // 事件 AST / 回调名 → 连续出错次数
   const timerFaults = new Map();       // 定时器 AST → 连续出错次数
   const timerStops = new Set();        // 所有在跑的定时器的停止句柄
 
@@ -193,6 +194,29 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
     goto: (p) => { gotoPage(strOf(p)); return null; },
   };
 
+  /* ---- 能力层：按 @need 声明注入浏览器能力（未声明 = 运行期也没有） ---- */
+  const capEnv = createCapEnv(prog.needs || new Set(), {
+    pageName: prog.sourceName || (prog.page && prog.page.name) || 'page',
+    faults,
+    callFn: (name, values) => invokeNamed(name, values, 0),
+    defer: (fn) => {
+      const run = () => {
+        if (!alive) return;
+        try {
+          budget = MAX_STEPS;
+          fn();
+        } catch (err) {
+          budget = MAX_STEPS;
+          faults.report(`延迟回调出错（已隔离，页面继续运行）：${err && (err.msg || err.message) || err}`);
+        }
+      };
+      if (typeof queueMicrotask === 'function') queueMicrotask(run);
+      else Promise.resolve().then(run);
+    },
+    warn: (msg) => faults.report(strOf(msg)),
+  });
+  Object.assign(builtins, capEnv.fns);
+
   /* ---- 名字解析 ---- */
   function lookup(name, env) {
     if (env && env.locals.has(name)) return { kind: 'local', cell: env.locals.get(name) };
@@ -213,7 +237,8 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
       case 'ident': {
         const r = lookup(e.name, env);
         if (r.kind === 'state' || r.kind === 'local') return r.cell.get();
-        fail(`${e.name} 是${r.kind === 'fn' ? '函数' : '内建函数'}，不能当值使用`, e.line, 1, prog.sourceName);
+        if (r.kind === 'fn') return { __fn: e.name }; // 函数名作值 = 能力回调引用
+        fail(`${e.name} 是内建函数，不能当值使用`, e.line, 1, prog.sourceName);
       }
       case 'call': return callByName(e.name, e.args.map((a) => evalExpr(a, env)), env, e.line);
       case 'bin': {
@@ -288,6 +313,30 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
       return builtins[name](...args);
     }
     fail(`未定义的函数 ${name}()`, line || 0, 1, prog.sourceName);
+  }
+
+  /* 按名字调用用户函数（能力回调入口）：带错误边界与按名熔断。 */
+  function invokeNamed(name, values, line) {
+    const key = 'cb:' + name;
+    if ((handlerFaults.get(key) || 0) >= HANDLER_FAULT_LIMIT) return null; // 已熔断
+    const prevBudget = budget;
+    budget = MAX_STEPS;
+    try {
+      const res = callByName(name, values, null, line || 0);
+      flush();
+      return res;
+    } catch (err) {
+      budget = MAX_STEPS;
+      const n = (handlerFaults.get(key) || 0) + 1;
+      handlerFaults.set(key, n);
+      const detail = err && (err.msg || err.message) || String(err);
+      if (n >= HANDLER_FAULT_LIMIT) faults.report(`回调 ${name}() 连续出错 ${HANDLER_FAULT_LIMIT} 次，已熔断停用：${detail}`);
+      else faults.report(`回调 ${name}() 出错（已隔离，页面继续运行）：${detail}`);
+      try { flush(); } catch { /* flush 自带熔断 */ }
+      return null;
+    } finally {
+      budget = prevBudget;
+    }
   }
 
   /* 事件入口：执行一个调用表达式并同步 flush。 */
@@ -553,6 +602,7 @@ export function createRuntime(prog, hooks = {}, limits = {}) {
       for (const stop of [...timerStops]) stop();
       timerStops.clear();
       timerFaults.clear();
+      try { capEnv.dispose(); } catch { /* 能力清理绝不影响页面 */ }
       rootScope.kill();
       /* 兜底：任何漏登记的效果在这里强制回收，杜绝离场泄漏 */
       for (const e of allEffects) if (e.alive) e.kill();

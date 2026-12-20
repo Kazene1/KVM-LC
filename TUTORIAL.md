@@ -349,15 +349,83 @@ const file = KVM.assemble(triple);   // 单文件 HTML 字符串
 
 ---
 
+## 第 12 课：能力声明与虚拟机 API（浏览器功能唯一通道）
+
+页面**不允许**直接调浏览器的任何功能——语言里根本拼不出来（无成员访问宿主、
+无 eval、无全局对象）。所有浏览器功能走两步：**先声明，再调用虚拟机 API**。
+
+### 12.1 声明：@need
+
+```text
+@need store, net, notice        // 文件头，可多行，逗号分隔
+@page demo
+…
+```
+
+没声明就调用 → **编译期直接报错**：`调用 save() 需要在文件头声明 @need store`。
+声明了但浏览器没有这个 API → 运行期受控报错（右下角 ⚡），页面继续活着。
+
+### 12.2 调用：14 类能力、32 个虚拟机函数
+
+| @need | 函数 | 干什么 |
+| --- | --- | --- |
+| `store` | `save(k,v)` `load(k)` `drop(k)` `storeKeys()` | 本地存档（按页面命名空间隔离） |
+| `net` | `httpGet(url, 收到, 失败)` `httpPost(url, body, 收到, 失败)` | 网络请求（只许 http/https） |
+| `clip` | `clipWrite(s)` `clipRead(收到, 失败)` | 剪贴板 |
+| `notice` | `notify(标题, 正文)` | 系统通知 |
+| `shake` | `shake(毫秒)` | 振动 |
+| `where` | `geo(收到, 失败)` | 定位（收到({lat, lon, acc})） |
+| `full` | `fullOn()` `fullOff()` | 全屏 |
+| `share` | `share(标题, 正文, 收到, 失败)` | 系统分享 |
+| `file` | `saveFile(文件名, 内容)` | 下载文件 |
+| `print` | `printPage()` | 打印 |
+| `view` | `vw()` `vh()` `toTop()` | 视口宽高 / 回顶部 |
+| `device` | `lang()` `online()` `platform()` | 语言 / 在线 / 平台 |
+| `sound` | `beep(频率, 毫秒)` | 蜂鸣声 |
+| `socket` | `sockOpen(url, 收到消息, 已连上)` `sockSend(s)` `sockClose()` | 长连接（只许 ws/wss） |
+
+**回调写法**：异步函数的回调位置直接写函数名（不用引号、不用箭头）——
+
+```text
+@need net
+@mind
+  fn 查天气 {
+    httpGet("https://api.example.com/weather", 好了, 糟了)
+  }
+  fn 好了(data, status) {
+    toast("拿到了：" + data)
+  }
+  fn 糟了(msg) {
+    toast("失败：" + msg)
+  }
+```
+
+回调由虚拟机带错误边界执行：回调里写崩了只坏它自己（连错 10 次该回调停用），
+页面和网络能力都不受影响。
+
+### 12.3 安全与兼容（为什么这样设计）
+
+- **默认拒绝**：不声明就没有这个函数——页面对浏览器能力的可见面 = `@need` 清单；
+- **单点维护**：全部实现在 `kvm/caps.js` 一个文件；能力表 `CAPS` 是唯一事实源，
+  加能力 = 表加一行 + 运行时/导出各一份实现，**parity 测试**自动卡住遗漏；
+- **强兼容**：每个调用先特性检测（含 `webkit` 前缀回退），没有就受控报错；
+- **带约束**：`net` 仅 http/https、`socket` 仅 ws/wss、`store` 页面级命名空间、
+  `href`/`src` 全链路 URL 消毒（编译期 + 渲染期，抗换行绕过）；
+- **导出同语义**：`dist/` 单文件产物携带同一套能力实现。
+
+上手就看演示页：`#/caps.kvm`（存档 / 通知 / 剪贴板 / 视口 / 声音 / 分享）。
+
+> 小知识：标识符**支持中文**——`fn 分享好`、`state 数量` 都合法，回调名随便起。
+
 ## 附录 A：词表速查
 
 **自有标签**（14）：`stage` `box` `row` `col` `txt` `title` `btn` `field`
 `area` `check` `list` `item` `img` `link`
 （→ 原生 `div/span/h1..h6/button/input/textarea/ul/li/img/a`，全部带 `.kvm-*` 类）
 
-**样式词**（26）：`pad` `margin` `gap` `bg` `fg` `size` `weight` `track`
+**样式词**（27）：`pad` `margin` `gap` `bg` `fg` `size` `weight` `track`
 `width` `height` `round` `border` `shadow` `align` `valign` `justify`
-`flow` `opacity` `z` `cursor` `line` `over` `font` `deco` `rotate`
+`flow` `wrap` `opacity` `z` `cursor` `line` `over` `font` `deco` `rotate`
 
 **属性**：`id` `cls` `src` `href` `alt` `hint` `type` `lvl` `bind` `show`
 
@@ -365,13 +433,20 @@ const file = KVM.assemble(triple);   // 单文件 HTML 字符串
 
 **语句关键字**：`state` `let` `fn` `if` `else` `for` `in` `return` `after` `every`
 
+**能力函数**（先 `@need` 声明，见第 12 课）：`save` `load` `drop` `storeKeys`
+`httpGet` `httpPost` `clipWrite` `clipRead` `notify` `shake` `geo` `fullOn` `fullOff`
+`share` `saveFile` `printPage` `vw` `vh` `toTop` `lang` `online` `platform`
+`beep` `sockOpen` `sockSend` `sockClose`
+
 **运算词**：`and` `or` `not` `is` `isnt`（别名 `==` `!=`）+ `+ - * / % < <= > >=`
 
 **内建函数**：`log` `len` `str` `num` `upper` `lower` `trim` `join` `push`
 `remove` `has` `keys` `values` `now` `min` `max` `abs` `floor` `ceil` `round`
 `range` `title` `toast` `goto`
 
-**段落标记**：`@page` `@skin` `@body` `@mind` `@use` `@done`（`//` 注释）
+**段落标记**：`@page` `@skin` `@body` `@mind` `@use` `@need` `@done`（`//` 注释）
+
+**标识符**：Unicode 字母开头，**支持中文**（`数量`、`分享好` 都是合法名字）
 
 ---
 
@@ -389,4 +464,9 @@ const file = KVM.assemble(triple);   // 单文件 HTML 字符串
 | `语句之间需要换行` | 一行写了两条语句 | mind 一行一条 |
 | `执行超出步数上限` | 死循环/自增风暴 | 检查绑定是否自触发；虚拟机也会熔断兜底 |
 | 页面右下角 ⚡ 浮层 | 运行期故障（被兜底了） | 看消息与 `faults.snapshot()` 定位 |
+| `调用 xxx() 需要在文件头声明 @need 能力` | 用了没声明的浏览器功能 | 文件头加 `@need 能力名` |
+| `未知能力 "yyy"` | @need 拼错能力名 | 对照第 12 课能力表 |
+| `只允许 http/https 地址` | httpGet/httpPost 收到危险协议 | 换 http(s) 地址（运行期白名单在把关） |
+| `xx 能力不可用` | 浏览器没这个 API 或权限被拒 | 受控报错已被隔离，页面继续；检查权限 |
+| `href 只允许白名单协议` | 静态地址写成 javascript: 等 | 换 http/https/mailto 或相对地址 |
 | `状态 xxx 不存在` | dispose 后再操作句柄，或拼错状态名 | 换页后旧句柄已失效属设计；检查拼写 |

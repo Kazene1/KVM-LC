@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 
 import {
   parse, verify, translate, assemble, createRuntime, mount, boot, routePage,
-  resolveUses, faults,
+  resolveUses, faults, safeUrl, CAPS, CAPS_PRELUDE_SRC, CAP_GATE, isBuiltin,
   KvmError, VERSION, DEFAULT_PAGE, TAGS, SKIN_PROPS,
 } from '../kvm.js';
 import { makeDoc, walk, findText, findTag, findTags } from './fakedom.mjs';
@@ -310,11 +310,9 @@ test('title / toast 走注入钩子', () => {
   assert.equal(s, '嗨');
 });
 
-test('未定义名字 / 未定义函数报错', () => {
-  const r = rt('@mind\n  state x = 1\n  fn f { return y }\n@done\n');
-  assert.throws(() => r.call('f'), /未定义的名字 y/);
-  const r2 = rt('@mind\n  state x = 1\n  fn f { return nope() }\n@done\n');
-  assert.throws(() => r2.call('f'), /未定义的函数 nope/);
+test('未定义名字 / 未定义函数报错（编译期静态拦截）', () => {
+  assert.throws(() => rt('@mind\n  state x = 1\n  fn f { return y }\n@done\n'), /未定义的名字 y/);
+  assert.throws(() => rt('@mind\n  state x = 1\n  fn f { return nope() }\n@done\n'), /未定义的函数 nope/);
 });
 
 test('递归深度与步数护栏', () => {
@@ -897,7 +895,7 @@ await testAsync('GET /kvm.js 与内核模块 /kvm/*.js 放行（白名单）', a
     assert.ok(body.includes('KVM_LC'));
     assert.ok(body.includes('boot'));
     /* 内核分层模块（门面相对导入）也要可达 */
-    for (const mod of ['core', 'mind', 'parser', 'runtime', 'render', 'codegen', 'boot']) {
+    for (const mod of ['core', 'caps', 'mind', 'parser', 'runtime', 'render', 'codegen', 'boot']) {
       const m = await fetch(`http://localhost:${port}/kvm/${mod}.js`);
       assert.equal(m.status, 200, `/kvm/${mod}.js 应可达`);
       assert.match(m.headers.get('content-type'), /javascript/);
@@ -960,6 +958,232 @@ await testAsync('不存在的 .kvm 应用 → 404；方法限制 → 405', async
     const post = await fetch(`http://localhost:${port}/`, { method: 'POST' });
     assert.equal(post.status, 405);
   });
+});
+
+/* ================================================================ 能力层 */
+console.log('\n[12] 能力层：@need 声明 → 虚拟机 API（浏览器功能唯一通道）');
+
+test('@need 解析与未知能力名报错', () => {
+  const p = parse('@need store, net\n@need clip\n@page t\n@body\n  txt "x"\n@done\n', 't.kvm');
+  assert.deepEqual([...p.needs].sort(), ['clip', 'net', 'store']);
+  assert.throws(() => parse('@need storee\n@page t\n@body\n  txt "x"\n@done\n', 't.kvm'), /未知能力 "storee"/);
+  assert.throws(() => parse('@need\n@page t\n@body\n  txt "x"\n@done\n', 't.kvm'), /@need 后面要写能力名/);
+});
+
+test('未声明能力 → 编译期静态拒绝（提示 @need）', () => {
+  const src = `@page t
+@body
+  btn on:tap=go "存"
+@done
+@mind
+  fn go { save("k", 1) }
+@done
+`;
+  assert.throws(() => parse(src, 't.kvm'), /@need store/);
+  const ok = parse('@need store\n' + src, 't.kvm');
+  assert.ok(ok.needs.has('store'));
+});
+
+test('能力函数进词表，但受 CAP_GATE 静态门控', () => {
+  assert.equal(CAP_GATE.save, 'store');
+  assert.equal(CAP_GATE.httpGet, 'net');
+  assert.equal(CAP_GATE.sockOpen, 'socket');
+  for (const c of CAPS) for (const f of c.fns) assert.ok(isBuiltin(f), `${f} 应是内建`);
+});
+
+await testAsync('store：save/load/drop/storeKeys 按页面命名空间隔离', async () => {
+  const hadLs = 'localStorage' in globalThis;
+  const oldLs = globalThis.localStorage;
+  const mem = new Map();
+  globalThis.localStorage = {
+    get length() { return mem.size; },
+    key: (i) => [...mem.keys()][i] ?? null,
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: (k) => { mem.delete(k); },
+  };
+  try {
+    mem.set('kvm:other.kvm:secret', '"别人的"'); // 别的页面的数据
+    const doc = makeDoc();
+    const root = doc.createElement('div');
+    const src = `@need store
+@page t
+@body
+  btn on:tap=go "存"
+  txt "{{ out }}"
+@done
+@mind
+  state out = ""
+  fn go {
+    save("k", { a: 1 })
+    out = str(load("k").a) + "/" + join(storeKeys(), ",")
+  }
+@done
+`;
+    const h = mount(src, root, { document: doc, sourceName: 't.kvm', hooks });
+    findTags(root, 'button')[0].fire('click');
+    assert.equal(h.get('out'), '1/k', '只看到自己命名空间的键');
+    assert.ok(mem.has('kvm:t.kvm:k'), '底层键带页面前缀');
+    assert.ok(!mem.has('kvm:t.kvm:secret'), '读不到别的页面的数据');
+    h.dispose();
+  } finally {
+    if (hadLs) globalThis.localStorage = oldLs; else delete globalThis.localStorage;
+  }
+});
+
+await testAsync('net：httpGet 回调（函数名作参数）+ 状态码回传', async () => {
+  const hadFetch = 'fetch' in globalThis;
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => ({ ok: true, status: 200, text: async () => `PONG:${url}` });
+  try {
+    const doc = makeDoc();
+    const root = doc.createElement('div');
+    const src = `@need net
+@page t
+@body
+  btn on:tap=go "请求"
+  txt "{{ out }}"
+@done
+@mind
+  state out = ""
+  fn go {
+    httpGet("/ping", 收到, 失败)
+  }
+  fn 收到(data, status) {
+    out = data + "#" + str(status)
+  }
+  fn 失败(msg) {
+    out = "ERR:" + msg
+  }
+@done
+`;
+    const h = mount(src, root, { document: doc, sourceName: 't.kvm', hooks });
+    findTags(root, 'button')[0].fire('click');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(h.get('out'), 'PONG:/ping#200', 'ok 回调收到数据与状态码');
+    h.dispose();
+  } finally {
+    if (hadFetch) globalThis.fetch = oldFetch; else delete globalThis.fetch;
+  }
+});
+
+test('net：javascript: 地址在运行期被协议白名单拒绝（隔离上报）', () => {
+  faults.reset();
+  const doc = makeDoc();
+  const root = doc.createElement('div');
+  const src = `@need net
+@page t
+@body
+  btn on:tap=go "坏请求"
+@done
+@mind
+  fn go { httpGet("javascript:alert(1)", ok1, bad1) }
+  fn ok1(a) { log(a) }
+  fn bad1(m) { log(m) }
+@done
+`;
+  const h = mount(src, root, { document: doc, hooks });
+  findTags(root, 'button')[0].fire('click');
+  assert.ok(faults.snapshot().entries.some((e) => /只允许 http\/https/.test(e.msg)), '协议被拒绝且被隔离：' + JSON.stringify(faults.snapshot().entries.slice(-1)));
+  h.dispose();
+  faults.reset();
+});
+
+await testAsync('能力不可用（浏览器没这个 API）→ 受控报错，页面继续活着', async () => {
+  faults.reset();
+  const doc = makeDoc();
+  const root = doc.createElement('div');
+  /* Node 环境没有 navigator.clipboard → clipWrite 必须受控失败 */
+  const src = `@need clip
+@page t
+@body
+  btn on:tap=go "复制"
+  txt "页面还活着"
+@done
+@mind
+  fn go { clipWrite("x") }
+@done
+`;
+  const h = mount(src, root, { document: doc, hooks });
+  findTags(root, 'button')[0].fire('click');
+  assert.ok(faults.snapshot().entries.some((e) => /clip 能力不可用/.test(e.msg)), '受控报错：' + JSON.stringify(faults.snapshot().entries.slice(-1)));
+  assert.ok(findText(root, '页面还活着'), '页面本体不受影响');
+  h.dispose();
+  faults.reset();
+});
+
+test('URL 消毒：静态 javascript: href 编译期拒绝', () => {
+  const src = `@page t
+@body
+  link href="javascript:alert(1)" "点我"
+@done
+`;
+  assert.throws(() => parse(src, 't.kvm'), /白名单协议/);
+  const ok = parse('@page t\n@body\n  link href="https://example.com" "站"\n@done\n', 't.kvm');
+  assert.equal(ok.body.children[0].attrs[0].value, 'https://example.com');
+});
+
+test('URL 消毒：safeUrl 抗换行绕过 + src 只认图片 data', () => {
+  assert.equal(safeUrl('javascript:alert(1)', 'href'), '');
+  assert.equal(safeUrl('java\nscript:alert(1)', 'href'), '', '换行绕过被剥空白后识别');
+  assert.equal(safeUrl('  \tJAVAscript:alert(1)', 'href'), '');
+  assert.equal(safeUrl('https://a.b/c', 'href'), 'https://a.b/c');
+  assert.equal(safeUrl('mailto:x@y.z', 'href'), 'mailto:x@y.z');
+  assert.equal(safeUrl('#section', 'href'), '#section');
+  assert.equal(safeUrl('/relative/x', 'href'), '/relative/x');
+  assert.equal(safeUrl('data:text/html,<script>', 'src'), '', '非图片 data 被拒');
+  assert.equal(safeUrl('data:image/png;base64,AAAA', 'src'), 'data:image/png;base64,AAAA');
+  assert.equal(safeUrl('javascript:alert(1)', 'src'), '');
+});
+
+await testAsync('动态 href 也在渲染期消毒（{{ }} 拼不出危险协议）', async () => {
+  const doc = makeDoc();
+  const root = doc.createElement('div');
+  const src = `@page t
+@body
+  link href="{{ u }}" "走"
+@done
+@mind
+  state u = "https://ok.example"
+@done
+`;
+  const h = mount(src, root, { document: doc, hooks });
+  const a = findTags(root, 'a')[0];
+  assert.equal(a.getAttribute('href'), 'https://ok.example');
+  h.set('u', 'javascript:alert(1)');
+  assert.equal(a.getAttribute('href'), '', '危险协议被消毒成空');
+  h.dispose();
+});
+
+test('导出通道一致性：CAPS 表 ↔ PRELUDE 实现（parity）', () => {
+  for (const c of CAPS) {
+    for (const f of c.fns) {
+      assert.ok(new RegExp(`function ${f}\\b`).test(CAPS_PRELUDE_SRC), `PRELUDE 缺少 ${f}()`);
+      assert.equal(CAP_GATE[f], c.need, `${f} 应门控到 ${c.need}`);
+    }
+  }
+  const needs = CAPS.map((c) => c.need).join(', ');
+  const src = `@need ${needs}
+@page t
+@body
+  btn on:tap=go "跑"
+@done
+@mind
+  fn go { save("k", 1) }
+@done
+`;
+  const t = translate(src, { sourceName: 't.kvm' });
+  assert.ok(t.js.includes('function save('), '产物含 store 实现');
+  assert.ok(t.js.includes('function sockOpen('), '产物含 socket 实现');
+  assert.ok(t.js.includes('__capctx'), '产物含能力上下文');
+  assert.ok(!t.js.includes('__KVM_PAGE__'), '页面名占位已注入');
+  assert.ok(t.js.includes("page: 't.kvm'"), '命名空间用页面名');
+});
+
+test('未声明能力的页面，产物不携带能力实现（默认拒绝）', () => {
+  const src = '@page t\n@body\n  txt "hi"\n@done\n';
+  const t = translate(src, { sourceName: 't.kvm' });
+  assert.ok(!t.js.includes('function save('), '未 @need 不打包 store');
 });
 
 /* ================================================================ 汇总 */

@@ -5,6 +5,7 @@
 import { fail, TAGS, nativeTagOf } from './core.js';
 import { parse, isBuiltin } from './parser.js';
 import { lvalueRoot, lvaluePath } from './mind.js';
+import { CAPS_PRELUDE_SRC, CAP_GATE } from './caps.js';
 /* ==================================================================
  * 翻译器：把同一份 IR 翻译成原生三元组 { html, css, js }
  * —— 这就是“浏览器如何认识 KVM_LC”的答案：
@@ -130,8 +131,14 @@ function genExpr(e, g) {
       break;
     }
     case 'call': {
-      const args = e.args.map((a) => genExpr(a, g)).join(', ');
-      if (g.prog.fnSet.has(e.name)) {
+      const isUserFn = g.prog.fnSet.has(e.name);
+      const capNeed = CAP_GATE[e.name];
+      const args = e.args.map((a) => (
+        capNeed && !isUserFn && a.k === 'ident' && g.prog.fnSet.has(a.name)
+          ? `__fnref(${q(a.name)})`
+          : genExpr(a, g)
+      )).join(', ');
+      if (isUserFn) {
         if (g.locals.has(e.name)) fail(`${e.name} 是变量，不能当函数调用`, e.line, 1, g.prog.sourceName);
         return `F.${e.name}(${args})`;
       }
@@ -169,8 +176,14 @@ function genExpr(e, g) {
 }
 
 function genCallStmt(call, g) {
-  const args = call.args.map((a) => genExpr(a, g)).join(', ');
-  if (g.prog.fnSet.has(call.name)) {
+  const capNeed = CAP_GATE[call.name];
+  const isUserFn = g.prog.fnSet.has(call.name);
+  const args = call.args.map((a) => (
+    capNeed && !isUserFn && a.k === 'ident' && g.prog.fnSet.has(a.name)
+      ? `__fnref(${q(a.name)})`
+      : genExpr(a, g)
+  )).join(', ');
+  if (isUserFn) {
     if (g.locals.has(call.name)) fail(`${call.name} 是变量，不能当函数调用`, call.line, 1, g.prog.sourceName);
     return `F.${call.name}(${args});`;
   }
@@ -279,7 +292,9 @@ function genNode(node, g, P, B, Ws, out) {
         out.push(`Ws.push(mk(function(){ const v = ${genCompose(a.parts, g)}; const b = ${q(staticCls)}; ${t}.className = v ? b + ' ' + v : b; }));`);
       } else {
         const an = a.name === 'hint' ? 'placeholder' : a.name;
-        out.push(`Ws.push(mk(function(){ ${t}.setAttribute(${q(an)}, ${genCompose(a.parts, g)}); }));`);
+        const val = genCompose(a.parts, g);
+        const expr = (an === 'href' || an === 'src') ? `__u(${val}, ${q(an)})` : val;
+        out.push(`Ws.push(mk(function(){ ${t}.setAttribute(${q(an)}, ${expr}); }));`);
       }
     } else if (a.kind === 'show') {
       out.push(`Ws.push(mk(function(){ ${t}.style.display = (${genExpr(a.test, g)}) ? '' : 'none'; }));`);
@@ -391,6 +406,33 @@ function __timer(interval, ms, fn) {
   }
   return function () { if (interval) clearInterval(id); else clearTimeout(id); };
 }
+function __fnref(n) { return { __fn: n }; }
+function __u(v, kind) {
+  v = String(v == null ? '' : v);
+  var probe = v.replace(/[\t\r\n\f\v ]/g, '');
+  if (!probe) return '';
+  var m = probe.match(/^([A-Za-z][A-Za-z0-9+.-]*):/);
+  if (!m) return v;
+  var s = m[1].toLowerCase();
+  if (kind === 'src') {
+    if (s === 'data') return /^data:image\/(png|jpe?g|gif|webp|avif|svg\+xml);/i.test(probe) ? v : '';
+    return (s === 'http' || s === 'https') ? v : '';
+  }
+  if (s === 'mailto') return v;
+  return (s === 'http' || s === 'https') ? v : '';
+}
+var __capctx = {
+  page: '__KVM_PAGE__',
+  call: function (name, args) {
+    if (!name) return null;
+    try { return F[name].apply(null, args); } catch (e) { console.warn('KVM 回调出错：' + e); return null; }
+  },
+  defer: function (fn) {
+    var q = (typeof queueMicrotask === 'function') ? queueMicrotask : function (f) { setTimeout(f, 0); };
+    q(function () { try { fn(); } catch (e) { console.warn('KVM 延迟回调出错：' + e); } });
+  },
+  warn: function (m) { console.warn('KVM: ' + m); }
+};
 function ON(el, ev, fn) {
   if (ev === 'enter') el.addEventListener('keydown', function (e) { if (e.key === 'Enter') fn(e); });
   else el.addEventListener(ev === 'tap' ? 'click' : ev === 'type' ? 'input' : ev, fn);
@@ -481,7 +523,8 @@ function genJs(prog) {
   const lines = [];
   lines.push(`// KVM_LC 原生 JS 产物 —— 由 kvm.js 翻译（源：${prog.sourceName || prog.page.name}）`);
   lines.push('(function(root){');
-  lines.push(PRELUDE);
+  lines.push(PRELUDE.replace('__KVM_PAGE__', prog.sourceName || prog.page.name || 'page'));
+  if (prog.needs && prog.needs.size) lines.push(CAPS_PRELUDE_SRC);
   lines.push('const G = {};');
 
   /* 函数表 */

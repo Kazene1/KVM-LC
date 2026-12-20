@@ -12,6 +12,7 @@
  *   core → mind → parser → { runtime, render, codegen } → boot
  * ================================================================== */
 export * from './kvm/core.js';
+export * from './kvm/caps.js';
 export * from './kvm/mind.js';
 export * from './kvm/parser.js';
 export * from './kvm/runtime.js';

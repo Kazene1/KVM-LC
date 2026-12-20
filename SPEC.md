@@ -1,7 +1,7 @@
 # KVM_LC 语言规范 v0.2
 
 本文件描述 KVM_LC 内核（`kvm.js` 门面 + `kvm/` 分层模块）当前实现的可执行语义。
-关键字区分大小写；标识符为 `[A-Za-z_][A-Za-z0-9]*`（暂不支持 Unicode 标识符）；
+关键字区分大小写；标识符为 Unicode 字母开头（**支持中文**：`状态`、`分享好` 都可作名字）；
 注释 `// …` 到行尾。三种自有后缀替身原生三件套：`.kvm`（结构/页面，替身 html）、
 `.kvs`（样式，替身 css）、`.kvl`（逻辑，替身 js）。
 
@@ -24,7 +24,7 @@
 ## 2. 文件结构与 @use 拆分
 
 ```ebnf
-file   = { "@use" 文件名 }, [ "@page" page-line ], section*；
+file   = { "@use" 文件名 | "@need" 能力表 }, [ "@page" page-line ], section*；
 section= ("@skin" | "@body" | "@mind"), 行*, "@done" ;
 ```
 
@@ -45,6 +45,45 @@ section= ("@skin" | "@body" | "@mind"), 行*, "@done" ;
 - 引入文件可以再 `@use`（链式）；**循环引入报错**；层级上限 5。
 - 未解析的 `@use` 直接 `parse` 会报错并指向 `resolveUses`；
   `boot`（fetch 适配器）与 `kvmc`/`build`（fs 适配器）已内置解析。
+
+### 2.2 能力声明 @need（浏览器功能唯一通道）
+
+页面**永远拼不出原生 API**（语言无成员访问宿主、无 eval、无全局对象）。要用浏览器
+功能，必须在文件头声明能力，再调用虚拟机提供的同名函数：
+
+```text
+@need store, net          // 可多行、逗号分隔；能力名小写
+@page demo
+…
+@mind
+  fn go { httpGet("/api", 收到, 失败) }   // 未声明 net → 编译期报错
+```
+
+- **默认拒绝**：未声明 → 编译期静态报错（提示 `@need 能力名`），运行期也没有该函数；
+- 未知能力名报错并列出全部可用能力；
+- 回调写法：异步能力的回调位置**直接写函数名**（如 `收到`），响应到达时虚拟机带
+  错误边界执行它（参数多退少补，多余参数截断）。
+
+| @need 能力 | 虚拟机 API（自有词） | 代打的浏览器功能 |
+| --- | --- | --- |
+| `store` | `save(k,v)` `load(k)` `drop(k)` `storeKeys()` | localStorage（按 `kvm:页面:` 命名空间隔离） |
+| `net` | `httpGet(url, ok, bad)` `httpPost(url, body, ok, bad)` | fetch（仅 http/https 白名单） |
+| `clip` | `clipWrite(s)` `clipRead(ok, bad)` | 剪贴板 |
+| `notice` | `notify(title, body)` | 系统通知 |
+| `shake` | `shake(ms)` | 振动 |
+| `where` | `geo(ok, bad)` | 地理定位（回调收 `{lat, lon, acc}`） |
+| `full` | `fullOn()` `fullOff()` | 全屏（含 webkit 前缀兼容） |
+| `share` | `share(title, text, ok, bad)` | 系统分享（用户取消不算故障） |
+| `file` | `saveFile(name, content)` | Blob 下载 |
+| `print` | `printPage()` | window.print |
+| `view` | `vw()` `vh()` `toTop()` | 视口尺寸 / 回到顶部 |
+| `device` | `lang()` `online()` `platform()` | 语言 / 在线状态 / 平台 |
+| `sound` | `beep(freq, ms)` | WebAudio（含 webkit 前缀兼容） |
+| `socket` | `sockOpen(url, onMsg, onOpen)` `sockSend(s)` `sockClose()` | WebSocket（仅 ws/wss；每页一条） |
+
+能力层实现集中在 `kvm/caps.js` 单一文件（能力表 `CAPS` 是唯一事实源），
+每个调用都做特性检测——浏览器没有该 API 时受控报错（错误边界隔离），页面不崩。
+离线产物（translate）携带同一套实现（parity 测试卡住两边一致）。
 
 ## 3. @skin —— 样式段
 
@@ -69,7 +108,7 @@ section= ("@skin" | "@body" | "@mind"), 行*, "@done" ;
 | `pad` | padding | px | `align` | text-align | — |
 | `margin` | margin | px | `valign` | align-items | — |
 | `gap` | gap | px | `justify` | justify-content | — |
-| `bg` | background-color | — | `flow` | flex-direction | `row`/`col` |
+| `bg` | background-color | — | `flow` | flex-direction | `row`/`col` | `wrap` | flex-wrap | `wrap`/`nowrap` |
 | `fg` | color | — | `opacity` | opacity | — |
 | `size` | font-size | px | `z` | z-index | — |
 | `weight` | font-weight | — | `cursor` | cursor | — |
@@ -212,11 +251,19 @@ title(s)  toast(s)  goto(page)
 | 防线 | 隔离单位 | 熔断阈值 | 熔断动作 |
 | --- | --- | --- | --- |
 | 事件错误边界 | 单个 `on:` 处理器 | 连续 10 次出错 | 该处理器停用（不再响应） |
+| 回调错误边界 | 能力异步回调（按函数名） | 连续 10 次出错 | 该回调停用 |
 | 定时器错误边界 | 单个 `after`/`every` | 连续 5 次出错 | 该定时器停止 |
 | 渲染效果边界 | 单个绑定/条件/列表效果 | 连续 8 次出错 | 该效果回收（UI 停更但页面活着） |
 | 更新风暴熔断 | 一次 flush | 500 轮 | 清空脏队列并回收源头效果 |
 | 效果配额 | 页面全部效果 | `maxEffects` 默认 100 000（80% 预警） | 超限抛受控错误 → 错误页 |
 | 泄漏清扫 | 孤儿效果/作用域 | `sweep()` 与 boot 每 30 s | 回收订阅残余，`stats()` 可查账 |
+
+### 7.3 URL 消毒（防注入）
+
+`href` / `src` 只放行白名单协议：`href` = http/https/mailto（+ 相对地址、`#` 锚点）；
+`src` = http/https + `data:image/*`。判定前先剥掉空白与控制字符——浏览器解析 URL
+会忽略 `\t\r\n`，直接判原文会被 `java\nscript:` 绕过，本层已覆盖该绕过面。
+静态字面量在编译期拒绝；`{{ }}` 动态地址在渲染期消毒（危险协议置空）。
 
 `handle.stats()` 返回 `{ states, effectsAlive, effectsTotal, scopes, timers,
 flushes, elementsCreated, domNodes, faults, budgetLeft }`；
@@ -237,8 +284,8 @@ flushes, elementsCreated, domNodes, faults, budgetLeft }`；
    （每次打开应用都重新穿过虚拟机）。
 6. 启动后自动清扫：每 30 s `sweep()` 一次兜底回收；故障在右下角画 ⚡ 浮层。
 
-服务器放行的地址：`/`（外壳）、`/kvm.js` 与 `/kvm/{core,mind,parser,runtime,
-render,codegen,boot}.js`（内核白名单）、`/apps/*.{kvm,kvs,kvl}`（文本）；
+服务器放行的地址：`/`（外壳）、`/kvm.js` 与 `/kvm/{core,caps,mind,parser,
+runtime,render,codegen,boot}.js`（内核白名单）、`/apps/*.{kvm,kvs,kvl}`（文本）；
 `.html/.htm/.css` 与其余 `.js` 一律 404 并注明「后缀已被接管」；
 `.mjs/.md/.json` 不对外提供；非 GET → 405。
 

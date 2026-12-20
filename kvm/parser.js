@@ -2,8 +2,9 @@
  * KVM_LC · 编译前端：分段 / @use 解析 / @skin / @body / 整体编译 / 静态检查
  * 从内核单文件按层拆出；公共 API 统一经 kvm.js 门面导出。
  * ================================================================== */
-import { fail, KvmError, TAGS, SKIN_PROPS, EVENTS, NATIVE_TAG_HINT, KERNEL_CSS } from './core.js';
+import { fail, KvmError, TAGS, SKIN_PROPS, EVENTS, NATIVE_TAG_HINT, KERNEL_CSS, safeUrl } from './core.js';
 import { tokenizeMind, MindParser, parseExprSource, lvalueRoot, lvaluePath } from './mind.js';
+import { CAP_GATE, NEED_NAMES } from './caps.js';
 
 /* ================================================================ 分段
  * 文件 = 可选 @use 行 + 可选 @page 行 + @skin/@body/@mind 段（顺序任意、
@@ -16,7 +17,7 @@ import { tokenizeMind, MindParser, parseExprSource, lvalueRoot, lvaluePath } fro
  * ================================================================== */
 export function splitSections(source, sourceName = '') {
   const rawLines = source.split(/\r?\n/);
-  const out = { uses: [], page: null, skin: null, body: null, mind: null };
+  const out = { uses: [], needs: [], page: null, skin: null, body: null, mind: null };
   let cur = null; // {kind, lines, startLine}
   const closeCur = () => {
     if (!cur) return;
@@ -37,11 +38,23 @@ export function splitSections(source, sourceName = '') {
       out.uses.push({ name: um[1], line: ln });
       continue;
     }
-    const m = trimmed.match(/^@(page|skin|body|mind|use)\b(.*)$/);
-    if (!m) fail(`这里应该以 @use / @page / @skin / @body / @mind 开头（或写 // 注释），实际是 ${JSON.stringify(trimmed.slice(0, 24))}`, ln, 1, sourceName);
+    if (trimmed.startsWith('@need')) {
+      const rest = trimmed.slice(5).trim();
+      if (!rest) fail('@need 后面要写能力名，例如 @need store, net', ln, 1, sourceName);
+      for (const piece of rest.split(',')) {
+        const n = piece.trim();
+        if (!n) continue;
+        if (!/^[a-z][a-z0-9]*$/.test(n)) fail(`能力名不合法：${JSON.stringify(n)}（小写字母开头）`, ln, 1, sourceName);
+        out.needs.push({ name: n, line: ln });
+      }
+      continue;
+    }
+    const m = trimmed.match(/^@(page|skin|body|mind|use|need)\b(.*)$/);
+    if (!m) fail(`这里应该以 @use / @need / @page / @skin / @body / @mind 开头（或写 // 注释），实际是 ${JSON.stringify(trimmed.slice(0, 24))}`, ln, 1, sourceName);
     const kind = m[1];
     const rest = m[2].trim();
     if (kind === 'use') fail('@use 后面必须紧跟文件名，例如 @use counter.kvs', ln, 1, sourceName);
+    if (kind === 'need') fail('@need 后面直接写能力名（逗号分隔），例如 @need store, net', ln, 1, sourceName);
     if (kind === 'page') {
       if (out.page) fail('@page 只能写一次', ln, 1, sourceName);
       out.page = parsePageLine(rest, ln, sourceName);
@@ -425,7 +438,7 @@ function parseBodyAttr(t, tag, ln, sourceName) {
   }
   if (name === 'bind') {
     if (!['field', 'area', 'check'].includes(tag)) fail('bind 只能用在 field / area / check 上', ln, 1, sourceName);
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) fail('bind 后面只写状态名，例如 bind=draft', ln, 1, sourceName);
+    if (!/^[\p{L}_][\p{L}\p{N}_]*$/u.test(value)) fail('bind 后面只写状态名，例如 bind=draft', ln, 1, sourceName);
     return { name, kind: 'bind', state: value, line: ln };
   }
   if (name === 'show') {
@@ -454,6 +467,9 @@ function parseBodyAttr(t, tag, ln, sourceName) {
   const unquoted = /^["']/.test(value) ? value.slice(1, -1) : value;
   if (unquoted.includes('{{')) {
     return { name, kind: 'dyn', parts: splitInterp(unquoted, ln, sourceName), line: ln };
+  }
+  if ((name === 'href' || name === 'src') && unquoted.trim() && !safeUrl(unquoted, name)) {
+    fail(`${name} 只允许白名单协议（href: http/https/mailto；src: http/https/data:image），收到 ${JSON.stringify(unquoted.slice(0, 40))}`, ln, 1, sourceName);
   }
   return { name, kind: 'static', value: unquoted, line: ln };
 }
@@ -545,6 +561,13 @@ export function parse(source, sourceName = '') {
       secs.uses[0].line, 1, sourceName,
     );
   }
+  const needs = new Set();
+  for (const nd of secs.needs) {
+    if (!NEED_NAMES.includes(nd.name)) {
+      fail(`未知能力 ${JSON.stringify(nd.name)}（可用：${NEED_NAMES.join(', ')}）`, nd.line, 1, sourceName);
+    }
+    needs.add(nd.name);
+  }
   const page = secs.page || { name: 'page', title: null, line: 1 };
   const skin = secs.skin ? parseSkin(secs.skin, sourceName) : [];
   const body = secs.body ? parseBody(secs.body, sourceName) : { kind: 'block', children: [], line: 1 };
@@ -558,13 +581,22 @@ export function parse(source, sourceName = '') {
     void baseLine;
   }
   const prog = {
-    page, skin, body, mind,
+    page, skin, body, mind, needs,
     states: [], fns: [],
     css: compileSkinRules(skin, sourceName),
     sourceName,
   };
   indexMind(prog, sourceName);
   checkBody(prog, sourceName);
+  /* @mind 语句级静态检查（能力门 / 未定义名字 / 结构约束都在这里卡） */
+  {
+    const errs = [];
+    checkStmts(prog.mind, new Set(), prog, errs, sourceName, false);
+    if (errs.length) {
+      const e = errs[0];
+      fail(e.msg, e.line, e.col, e.sourceName || sourceName);
+    }
+  }
   return prog;
 }
 
@@ -623,6 +655,14 @@ const BUILTINS = new Set([
   'push', 'remove', 'has', 'keys', 'values',
   'now', 'min', 'max', 'abs', 'floor', 'ceil', 'round',
   'range', 'title', 'toast', 'goto',
+  /* 能力层函数（必须 @need 声明，见 CAP_GATE） */
+  'save', 'load', 'drop', 'storeKeys',
+  'httpGet', 'httpPost',
+  'clipWrite', 'clipRead',
+  'notify', 'shake', 'geo',
+  'fullOn', 'fullOff', 'share', 'saveFile', 'printPage',
+  'vw', 'vh', 'toTop', 'lang', 'online', 'platform',
+  'beep', 'sockOpen', 'sockSend', 'sockClose',
 ]);
 
 export function isBuiltin(name) { return BUILTINS.has(name); }
@@ -644,10 +684,19 @@ function checkExpr(ast, scope, prog, errs, sourceName, line) {
         errs.push({ line: e.line || line, col: 1, msg: `未定义的名字 ${e.name}`, sourceName });
         return;
       case 'call': {
-        const inFn = prog.fnSet.has(e.name) || BUILTINS.has(e.name) || sc.has(e.name);
+        const isUserFn = prog.fnSet.has(e.name);
+        const capNeed = CAP_GATE[e.name];
+        if (capNeed && !isUserFn && !(prog.needs && prog.needs.has(capNeed))) {
+          errs.push({ line: e.line || line, col: 1, msg: `调用 ${e.name}() 需要在文件头声明 @need ${capNeed}`, sourceName });
+        }
+        const inFn = isUserFn || BUILTINS.has(e.name) || sc.has(e.name);
         if (!inFn) errs.push({ line: e.line || line, col: 1, msg: `未定义的函数 ${e.name}()`, sourceName });
         else if (sc.has(e.name)) errs.push({ line: e.line || line, col: 1, msg: `${e.name} 是变量，不能当函数调用`, sourceName });
-        for (const a of e.args) walk(a, sc);
+        for (const a of e.args) {
+          /* 能力调用的回调参数允许直接写函数名（如 httpGet(url, 收到, 失败)） */
+          if (capNeed && !isUserFn && a.k === 'ident' && prog.fnSet.has(a.name)) continue;
+          walk(a, sc);
+        }
         return;
       }
       case 'bin': walk(e.l, sc); walk(e.r, sc); return;

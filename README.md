@@ -6,6 +6,8 @@
 全部写在自己的语法里；浏览器打开站点时**必须先启动 kvm 虚拟机**，
 由虚拟机把它们翻译成原生 HTML 节点、CSS 样式表和事件行为，页面才会出现。
 小页面一个 `.kvm` 写完；大项目用 `@use` 拆成三后缀多文件（见下文）。
+要用浏览器功能（存储/网络/通知/剪贴板…）必须先 **`@need` 声明能力**，
+再调用虚拟机提供的 API —— 页面永远接触不到原生接口（见「能力层」）。
 
 ```
 .kvm 源码 ──► 分段(@page/@skin/@body/@mind) ──► 词法 ──► 语法 ──► IR
@@ -98,7 +100,8 @@ npm run kvmc -- apps/todo.kvm -o dist   # 编译单个应用（自动解析 @use
 
 ```
 kvm.js                 内核门面（分层导出，浏览器入口 /kvm.js）
-kvm/core.js            错误、词表（标签/样式词/事件）、内核样式、故障内核
+kvm/core.js            错误、词表（标签/样式词/事件）、内核样式、故障内核、URL 消毒
+kvm/caps.js            能力层：14 类能力 / 32 个虚拟机 API（浏览器功能唯一通道）
 kvm/mind.js            mind 语言词法 + 语法（@mind 段的自有语言）
 kvm/parser.js          分段 / @use 解析 / @skin / @body / 整体编译 / 静态检查
 kvm/runtime.js         解释器：状态信号 + 依赖收集 + flush + 定时器（DOM 无关）
@@ -109,6 +112,7 @@ server/serve.mjs       零依赖服务器：生成引导外壳、后缀接管、
 apps/counter.kvm       计数器：状态 / 事件 / 双向绑定 / when-else / 标题联动
 apps/todo.kvm          待办结构（@use 拆分示范：+ todo.kvs 样式 + todo.kvl 逻辑）
 apps/guide.kvm         指南：全部自有标签与样式词展示 + hash 路由跳转
+apps/caps.kvm          能力展示：@need 声明 → 存档/通知/剪贴板/视口/声音/分享
 scripts/kvmc.mjs       编译 CLI：.kvm → 单文件原生 HTML（自动解析 @use）
 scripts/build.mjs      批量构建 + 预检 → dist/
 test/run.mjs           测试套件（66 用例）；test/fakedom.mjs 为 Node 端 DOM 桩
@@ -130,11 +134,40 @@ KVM.translate(src)          // → { html, css, js } 原生三元组
 KVM.assemble(triple)        // → 单文件原生 HTML 字符串
 KVM.routePage(hash)         // #/todo.kvm → todo.kvm（拒绝路径穿越与非 .kvm）
 KVM.faults                  // 故障内核：report / snapshot / reset / setHook
+KVM.CAPS / KVM.CAP_GATE     // 能力表（唯一事实源）与 函数→能力 静态门
 ```
 
 测试注入点：`mount/boot` 的 `hooks`（`log/toast/title/goto`）、`document`、`fetch`、
 `delay`、`maxEffects`、`autoSweep`；服务器 `node server/serve.mjs --port 0`
 支持随机端口（测试用）。
+
+## 能力层：浏览器功能的唯一通道（v0.3）
+
+页面源码里**没有任何原生 API 的拼法**：语言没有成员访问宿主、没有 eval、没有全局
+对象。想用浏览器功能，两步走：
+
+```text
+@need store, net, notice          ← 第一步：声明（可多行，逗号分隔）
+…
+  fn go { httpGet("/api", 收到, 失败) }   ← 第二步：调用虚拟机 API
+  fn 收到(data, status) { … }             ← 回调直接写函数名
+```
+
+- **默认拒绝**：未声明就调用 → 编译期报错并提示 `@need 能力名`；运行期也没有该函数；
+- **14 类能力 / 32 个 API**：`store` 存储 · `net` 网络 · `clip` 剪贴板 · `notice`
+  通知 · `shake` 振动 · `where` 定位 · `full` 全屏 · `share` 分享 · `file` 下载 ·
+  `print` 打印 · `view` 视口 · `device` 设备信息 · `sound` 声音 · `socket` 长连接
+  （完整词表见 SPEC §2.2 与 TUTORIAL 附录）；
+- **单点维护**：全部实现在 `kvm/caps.js` 一个文件，能力表 `CAPS` 是唯一事实源，
+  加能力 = 表里加一行 + 两处实现，parity 测试自动卡住遗漏 —— 审计、修漏洞、
+  AI 改动都只看这一层；
+- **强兼容**：每个调用都做特性检测（含 `webkit` 前缀回退），浏览器没有该 API 时
+  受控报错并被错误边界隔离，页面绝不裸崩；
+- **带安全约束**：`net` 只许 http/https、`socket` 只许 ws/wss、`store` 按页面
+  命名空间隔离；`href`/`src` 全链路 URL 消毒（抗 `java\nscript:` 换行绕过）；
+- **导出同语义**：`translate()` 的离线产物携带同一套能力实现（测试卡一致）。
+
+演示：`http://localhost:8080/#/caps.kvm`（存档、通知、剪贴板、视口、声音、分享）。
 
 ## 故障内核：写得烂也兜底（v0.2）
 
@@ -143,6 +176,7 @@ KVM.faults                  // 故障内核：report / snapshot / reset / setHoo
 | 防线 | 行为 |
 | --- | --- |
 | 事件错误边界 | `on:` 处理器运行期出错 → 隔离上报，页面继续；连错 10 次该处理器熔断停用 |
+| 回调错误边界 | 能力异步回调出错 → 隔离上报；连错 10 次该回调熔断停用 |
 | 渲染效果边界 | 单个绑定/条件/列表出错 → 隔离上报；连错 8 次该效果熔断回收 |
 | 更新风暴熔断 | 依赖自我触发超过 500 轮 → 回收源头效果、清空队列，页面不死循环 |
 | 效果配额 | `maxEffects` 默认 100 000，达 80% 预警，超限受控拒绝（错误页而非浏览器卡死） |

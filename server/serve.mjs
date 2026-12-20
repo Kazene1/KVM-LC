@@ -28,7 +28,7 @@ const MIME = {
 const APP_EXT = /\.(kvm|kvs|kvl)$/;
 
 /* 内核分层白名单：kvm.js 门面 + kvm/ 目录下的内核模块 */
-const KERNEL_MODULES = new Set(['core', 'mind', 'parser', 'runtime', 'render', 'codegen', 'boot']);
+const KERNEL_MODULES = new Set(['core', 'caps', 'mind', 'parser', 'runtime', 'render', 'codegen', 'boot']);
 
 async function serveKernel(dir, file) {
   try {
@@ -189,8 +189,11 @@ if (isMain) {
     const actual = srv.address().port;
     console.log(`KVM_LC server listening on http://localhost:${actual}/`);
     console.log(`  shell : /            (generated, no .html in repo)`);
-    console.log(`  kernel: /kvm.js`);
-    console.log(`  apps  : /#/counter.kvm  /#/todo.kvm  /#/guide.kvm`);
+    console.log(`  kernel: /kvm.js + /kvm/*.js（内核白名单）`);
+    fs.readdir(path.join(ROOT, 'apps'))
+      .then((names) => names.filter((n) => n.endsWith('.kvm')).sort())
+      .then((names) => console.log(`  apps  : ${names.map((n) => '/#/' + n).join('  ')}`))
+      .catch(() => console.log('  apps  : (apps/ 不可读)'));
     console.log(`LISTENING ${actual}`);
   });
 }

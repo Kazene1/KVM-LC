@@ -2,7 +2,7 @@
  * KVM_LC · 自研渲染器：IR → 原生 DOM（createElement + textContent，不用 innerHTML）
  * 从内核单文件按层拆出；公共 API 统一经 kvm.js 门面导出。
  * ================================================================== */
-import { fail, TAGS, EVENTS, strOf, nativeTagOf } from './core.js';
+import { fail, TAGS, EVENTS, strOf, nativeTagOf, safeUrl } from './core.js';
 
 /* ==================================================================
  * 自研渲染器：把 IR 画成原生 DOM（不使用 innerHTML，页面内容一律
@@ -63,7 +63,8 @@ function buildNode(node, parent, env, scope, ctx, before) {
     if (a.name === 'cls') { if (a.value) staticCls.push(a.value); continue; }
     if (a.name === 'lvl') continue; // lvl 只决定标签级别
     const attrName = a.name === 'hint' ? 'placeholder' : a.name;
-    el.setAttribute(attrName, a.value);
+    const attrVal = (attrName === 'href' || attrName === 'src') ? safeUrl(a.value, attrName) : a.value;
+    el.setAttribute(attrName, attrVal);
   }
   if (staticCls.length) el.className = `${meta.cls} ${staticCls.join(' ')}`;
   const baseCls = () => `${meta.cls}${staticCls.length ? ' ' + staticCls.join(' ') : ''}`;
@@ -76,6 +77,7 @@ function buildNode(node, parent, env, scope, ctx, before) {
         () => compose(a.parts, env, runtime),
         (v) => {
           if (name === 'cls') el.className = v ? `${baseCls()} ${v}` : baseCls();
+          else if (name === 'href' || name === 'src') el.setAttribute(name, safeUrl(v, name));
           else el.setAttribute(name, v);
         },
         scope,
